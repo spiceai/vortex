@@ -155,7 +155,7 @@ fn field_with_ext_metadata(
     ];
     let field = Field::new(name, storage, ext_dtype.is_nullable());
 
-    Ok(field.with_metadata(field_metadata.into()))
+    Ok(field.with_metadata(field_metadata))
 }
 
 #[test]
@@ -165,13 +165,10 @@ fn export_field_holds_vortex_id_and_base64_metadata() -> VortexResult<()> {
         .to_arrow_field("t", tagged_i64s(0xff)?.dtype())?;
 
     // The metadata `[0xff]` is not UTF-8, so the field carries it in padded base64.
-    let expected_field = Field::new("t", DataType::Int64, true).with_metadata(
-        [
-            (EXTENSION_TYPE_NAME_KEY.to_owned(), "test.tagged".to_owned()),
-            (EXTENSION_TYPE_METADATA_KEY.to_owned(), "/w==".to_owned()),
-        ]
-        .into(),
-    );
+    let expected_field = Field::new("t", DataType::Int64, true).with_metadata([
+        (EXTENSION_TYPE_NAME_KEY.to_owned(), "test.tagged".to_owned()),
+        (EXTENSION_TYPE_METADATA_KEY.to_owned(), "/w==".to_owned()),
+    ]);
     assert_eq!(field, expected_field);
 
     Ok(())
