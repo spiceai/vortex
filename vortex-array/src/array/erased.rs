@@ -9,6 +9,7 @@ use std::hash::Hasher;
 use std::ops::Range;
 use std::ptr;
 use std::sync::Arc;
+use std::sync::Weak;
 
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexExpect;
@@ -72,6 +73,17 @@ impl Iterator for DepthFirstArrayIterator {
     }
 }
 
+/// A non-owning weak reference to a type-erased array.
+#[derive(Clone)]
+pub struct WeakArrayRef(Weak<ArrayInner<dyn DynArrayData>>);
+
+impl WeakArrayRef {
+    /// Upgrade to a strong [`ArrayRef`] if at least one owner is still alive.
+    pub fn upgrade(&self) -> Option<ArrayRef> {
+        self.0.upgrade().map(ArrayRef)
+    }
+}
+
 /// A reference-counted pointer to a type-erased array.
 ///
 /// Wraps `Arc<ArrayInner<dyn DynArrayData>>` — a single 16-byte fat pointer.
@@ -81,6 +93,11 @@ impl Iterator for DepthFirstArrayIterator {
 pub struct ArrayRef(Arc<ArrayInner<dyn DynArrayData>>);
 
 impl ArrayRef {
+    /// Downgrade to a non-owning [`WeakArrayRef`].
+    pub fn downgrade(&self) -> WeakArrayRef {
+        WeakArrayRef(Arc::downgrade(&self.0))
+    }
+
     /// Create from an `Arc<ArrayInner<dyn DynArrayData>>`.
     pub(crate) fn from_inner<D: DynArrayData>(inner: Arc<ArrayInner<D>>) -> Self {
         Self(inner)

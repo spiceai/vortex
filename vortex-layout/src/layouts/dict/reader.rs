@@ -4,12 +4,12 @@
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use futures::FutureExt;
 use futures::TryFutureExt;
 use futures::future::BoxFuture;
 use futures::try_join;
+use parking_lot::Mutex;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
@@ -33,7 +33,6 @@ use vortex_expr::label_bound_tree;
 use vortex_expr::transform::partition_bound_annotations;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
-use vortex_utils::aliases::dash_map::DashMap;
 
 use super::DictLayout;
 use crate::LayoutReader;
@@ -42,6 +41,7 @@ use crate::RowSplits;
 use crate::SplitRange;
 use crate::arrays::shared::Shared;
 use crate::layouts::SharedArrayFuture;
+use crate::layouts::WeakArraySlot;
 use crate::segments::SegmentSource;
 
 pub struct DictReader {
@@ -51,10 +51,10 @@ pub struct DictReader {
 
     /// Length of the values array
     values_len: usize,
-    /// Cached dict values array
-    values_array: OnceLock<SharedArrayFuture>,
-    /// Cache of expression evaluation results on the values array by expression
-    values_evals: DashMap<ExactBoundExpr, SharedArrayFuture>,
+    /// Active dict values array shared across concurrent and overlapping readers of this chunk.
+    values_array: WeakArraySlot,
+    /// Active expression evaluations on the values array shared across active readers.
+    values_evals: Mutex<Vec<(ExactBoundExpr, WeakArraySlot)>>,
 
     values: LayoutReaderRef,
     codes: LayoutReaderRef,
@@ -93,46 +93,19 @@ impl DictReader {
             name,
             session,
             values_len,
-            values_array: Default::default(),
-            values_evals: DashMap::with_hasher_and_shard_amount(Default::default(), 8),
+            values_array: WeakArraySlot::new(),
+            values_evals: Mutex::new(Vec::new()),
             values,
             codes,
         })
     }
 
     fn values_array(&self) -> SharedArrayFuture {
-        // We capture the name, so it may be wrong if we re-use the same reader within multiple
-        // different parent readers. But that's rare...
-        let values_len = self.values_len;
-        let root = root()
-            .bind(self.values.dtype())
-            .vortex_expect("root must bind against the dictionary values dtype");
-        self.values_array
-            .get_or_init(move || {
-                self.values
-                    .projection_evaluation(
-                        &(0..values_len as u64),
-                        &root,
-                        MaskFuture::new_true(values_len),
-                    )
-                    .vortex_expect("must construct dict values array evaluation")
-                    .map_err(Arc::new)
-                    .map(move |array| Ok(Shared::new(array?).into_array()))
-                    .boxed()
-                    .shared()
-            })
-            .clone()
-    }
-
-    // This is the dict values array without canonicalization, if not already canonical
-    fn values_array_uncanonical(&self) -> SharedArrayFuture {
-        // We capture the name, so it may be wrong if we re-use the same reader within multiple
-        // different parent readers. But that's rare...
-        let values_len = self.values_len;
-        let root = root()
-            .bind(self.values.dtype())
-            .vortex_expect("root must bind against the dictionary values dtype");
-        self.values_array.get().cloned().unwrap_or_else(|| {
+        self.values_array.get_or_init(|| {
+            let values_len = self.values_len;
+            let root = root()
+                .bind(self.values.dtype())
+                .vortex_expect("root must bind against the dictionary values dtype");
             self.values
                 .projection_evaluation(
                     &(0..values_len as u64),
@@ -141,9 +114,30 @@ impl DictReader {
                 )
                 .vortex_expect("must construct dict values array evaluation")
                 .map_err(Arc::new)
+                .map(move |array| Ok(Shared::new(array?).into_array()))
                 .boxed()
-                .shared()
         })
+    }
+
+    // This is the dict values array without canonicalization, if not already canonical
+    fn values_array_uncanonical(&self) -> SharedArrayFuture {
+        if let Some(shared) = self.values_array.get() {
+            return shared;
+        }
+        let values_len = self.values_len;
+        let root = root()
+            .bind(self.values.dtype())
+            .vortex_expect("root must bind against the dictionary values dtype");
+        self.values
+            .projection_evaluation(
+                &(0..values_len as u64),
+                &root,
+                MaskFuture::new_true(values_len),
+            )
+            .vortex_expect("must construct dict values array evaluation")
+            .map_err(Arc::new)
+            .boxed()
+            .shared()
     }
 
     fn values_eval(&self, expr: BoundExpression) -> SharedArrayFuture {
@@ -153,24 +147,35 @@ impl DictReader {
         // TODO(joe): fixme
 
         let key = ExactBoundExpr(expr.clone());
+        let mut entries = self.values_evals.lock();
+        let mut found = None;
+        entries.retain(|(entry_key, slot)| {
+            if *entry_key == key {
+                found = Some(slot.clone());
+                true
+            } else {
+                slot.is_live()
+            }
+        });
+        let slot = match found {
+            Some(slot) => slot,
+            None => {
+                let slot = WeakArraySlot::new();
+                entries.push((key, slot.clone()));
+                slot
+            }
+        };
 
-        // Check cache first with read-only lock
-        if let Some(fut) = self.values_evals.get(&key) {
-            return fut.clone();
-        }
-
-        self.values_evals
-            .entry(key)
-            .or_insert_with(|| {
-                self.values_array_uncanonical()
-                    .map(move |array| {
-                        let array = array?.apply_bound(&expr)?;
-                        Ok(Shared::new(array).into_array())
-                    })
-                    .boxed()
-                    .shared()
-            })
-            .clone()
+        // Initialize while holding `entries` so another thread cannot prune the new slot as dead
+        // before it transitions to `InFlight`. Lock order stays `values_evals` -> `slot` -> `values_array`.
+        slot.get_or_init(|| {
+            self.values_array_uncanonical()
+                .map(move |array| {
+                    let array = array?.apply_bound(&expr)?;
+                    Ok(Shared::new(array).into_array())
+                })
+                .boxed()
+        })
     }
 }
 
@@ -357,6 +362,8 @@ impl LayoutReader for DictReader {
 mod tests {
     use std::sync::Arc;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use rstest::rstest;
     use vortex_array::ArrayContext;
@@ -365,8 +372,10 @@ mod tests {
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::BoolArray;
+    use vortex_array::arrays::Dict;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinArray;
+    use vortex_array::arrays::dict::DictArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldName;
@@ -388,6 +397,7 @@ mod tests {
     use vortex_array::expr::root;
     use vortex_array::validity::Validity;
     use vortex_btrblocks::BtrBlocksCompressorBuilder;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
@@ -395,6 +405,7 @@ mod tests {
     use vortex_io::session::RuntimeSessionExt;
     use vortex_session::VortexSession;
 
+    use super::DictReader;
     use crate::LayoutId;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
@@ -403,6 +414,9 @@ mod tests {
     use crate::layouts::dict::writer::DictLayoutOptions;
     use crate::layouts::dict::writer::DictStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::segments::SegmentFuture;
+    use crate::segments::SegmentId;
+    use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
@@ -841,5 +855,117 @@ mod tests {
         let (outer, inner) = split_bound(expr.clone(), &dtype).unwrap();
         assert_eq!(outer, expr.bind(&dtype).unwrap());
         assert_eq!(inner, None);
+    }
+
+    #[test]
+    fn dict_reader_releases_values_and_evals_after_active_reads_drop() -> VortexResult<()> {
+        struct CountingSegments {
+            inner: Arc<TestSegments>,
+            requests: Arc<AtomicUsize>,
+        }
+        impl SegmentSource for CountingSegments {
+            fn request(&self, id: SegmentId) -> SegmentFuture {
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                self.inner.request(id)
+            }
+        }
+
+        block_on(|handle| async {
+            let session = session_with_handle(handle);
+            let mut ctx = session.create_execution_ctx();
+            let source = VarBinArray::from_iter(
+                (0..64)
+                    .flat_map(|_| ["alpha", "beta", "gamma", "delta"])
+                    .map(Some),
+                DType::Utf8(Nullability::NonNullable),
+            )
+            .into_array();
+            let (layout, segments) = write_dict_layout(source, &session).await;
+
+            let requests = Arc::new(AtomicUsize::new(0));
+            let counting: Arc<dyn SegmentSource> = Arc::new(CountingSegments {
+                inner: Arc::clone(&segments),
+                requests: Arc::clone(&requests),
+            });
+            let reader =
+                layout.new_reader("dict".into(), counting, &session, &Default::default())?;
+            let dict_reader = reader
+                .as_any()
+                .downcast_ref::<DictReader>()
+                .vortex_expect("reader must be DictReader");
+            let proj = root().bind(reader.dtype())?;
+            let pred = eq(root(), lit("beta")).bind(reader.dtype())?;
+
+            // Concurrent projection reads share the same values and codes segment fetches.
+            let p1 = reader.projection_evaluation(&(0..128), &proj, MaskFuture::new_true(128))?;
+            let p2 = reader.projection_evaluation(&(128..256), &proj, MaskFuture::new_true(128))?;
+            let (a1, a2) = futures::join!(p1, p2);
+            let a1 = a1?;
+            let a2 = a2?;
+            let reqs_after_concurrent = requests.load(Ordering::Relaxed);
+            assert_eq!(reqs_after_concurrent, 2);
+            assert!(
+                dict_reader.values_array.is_live(),
+                "DictReader must keep sharing values while returned DictArrays are alive"
+            );
+
+            // A follow-up read while earlier batches remain buffered reuses the exact same
+            // Shared values instance without re-fetching the values segment.
+            let a3 = reader
+                .projection_evaluation(&(0..128), &proj, MaskFuture::new_true(128))?
+                .await?;
+            let d1 = a1.as_opt::<Dict>().vortex_expect("projection returns Dict");
+            let d3 = a3.as_opt::<Dict>().vortex_expect("projection returns Dict");
+            assert!(ArrayRef::ptr_eq(d1.values(), d3.values()));
+            // Only the codes segment may be re-requested (values stays live via a1/a2).
+            assert!(requests.load(Ordering::Relaxed) <= reqs_after_concurrent + 1);
+            drop((a1, a2, a3));
+
+            assert!(
+                !dict_reader.values_array.is_live(),
+                "DictReader must not retain values_array after active reads drop"
+            );
+
+            // Concurrent filter reads share the same values_eval future.
+            let reqs_before_filter = requests.load(Ordering::Relaxed);
+            let f1 = reader.filter_evaluation(&(0..128), &pred, MaskFuture::new_true(128))?;
+            let f2 = reader.filter_evaluation(&(128..256), &pred, MaskFuture::new_true(128))?;
+            let (m1, m2) = futures::join!(f1, f2);
+            let m1 = m1?;
+            let m2 = m2?;
+            assert_eq!(m1.true_count() + m2.true_count(), 64);
+            let reqs_after_filter = requests.load(Ordering::Relaxed);
+            assert_eq!(reqs_after_filter, reqs_before_filter + 2);
+            drop((m1, m2));
+
+            assert!(
+                dict_reader
+                    .values_evals
+                    .lock()
+                    .iter()
+                    .all(|(_, slot)| !slot.is_live()),
+                "DictReader must not retain values_evals after active reads drop"
+            );
+
+            // A follow-up read with another predicate prunes the dead entry and re-fetches cleanly.
+            let pred2 = eq(root(), lit("gamma")).bind(reader.dtype())?;
+            let mask2 = reader
+                .filter_evaluation(&(0..256), &pred2, MaskFuture::new_true(256))?
+                .await?;
+            assert_eq!(mask2.true_count(), 64);
+            assert_eq!(dict_reader.values_evals.lock().len(), 1);
+            assert!(requests.load(Ordering::Relaxed) > reqs_after_filter);
+
+            let again = reader
+                .projection_evaluation(&(0..4), &proj, MaskFuture::new_true(4))?
+                .await?;
+            let expected = VarBinArray::from_iter(
+                ["alpha", "beta", "gamma", "delta"].map(Some),
+                DType::Utf8(Nullability::NonNullable),
+            )
+            .into_array();
+            assert_arrays_eq!(again, expected, &mut ctx);
+            Ok(())
+        })
     }
 }

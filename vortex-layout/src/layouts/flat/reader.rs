@@ -4,7 +4,6 @@
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -25,6 +24,7 @@ use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
 use crate::layouts::SharedArrayFuture;
+use crate::layouts::WeakArraySlot;
 use crate::layouts::flat::FlatLayout;
 use crate::reader::LayoutReader;
 use crate::reader::RowSplits;
@@ -43,7 +43,7 @@ pub struct FlatReader {
     name: Arc<str>,
     segment_source: Arc<dyn SegmentSource>,
     session: VortexSession,
-    array: OnceLock<SharedArrayFuture>,
+    array: WeakArraySlot,
 }
 
 impl FlatReader {
@@ -58,40 +58,35 @@ impl FlatReader {
             name,
             segment_source,
             session,
-            array: Default::default(),
+            array: WeakArraySlot::new(),
         }
     }
 
     /// Register the segment request and return a future that would resolve into the deserialised array.
     fn array_future(&self) -> SharedArrayFuture {
-        let row_count =
-            usize::try_from(self.layout.row_count()).vortex_expect("row count must fit in usize");
-
-        self.array
-            .get_or_init(|| {
-                let segment_fut = self.segment_source.request(self.layout.segment_id());
-
-                let ctx = self.layout.array_ctx().clone();
-                let session = self.session.clone();
-                let dtype = self.layout.dtype().clone();
-                let array_tree = self.layout.array_tree().cloned();
-                async move {
-                    let segment = segment_fut.await?;
-                    let parts = if let Some(array_tree) = array_tree {
-                        // Use the pre-stored flatbuffer from layout metadata combined with segment buffers.
-                        SerializedArray::from_flatbuffer_and_segment(array_tree, segment)?
-                    } else {
-                        // Parse the flatbuffer from the segment itself.
-                        SerializedArray::try_from(segment)?
-                    };
-                    parts
-                        .decode(&dtype, row_count, &ctx, &session)
-                        .map_err(Arc::new)
-                }
-                .boxed()
-                .shared()
-            })
-            .clone()
+        self.array.get_or_init(|| {
+            let row_count = usize::try_from(self.layout.row_count())
+                .vortex_expect("row count must fit in usize");
+            let segment_fut = self.segment_source.request(self.layout.segment_id());
+            let ctx = self.layout.array_ctx().clone();
+            let session = self.session.clone();
+            let dtype = self.layout.dtype().clone();
+            let array_tree = self.layout.array_tree().cloned();
+            async move {
+                let segment = segment_fut.await?;
+                let parts = if let Some(array_tree) = array_tree {
+                    // Use the pre-stored flatbuffer from layout metadata combined with segment buffers.
+                    SerializedArray::from_flatbuffer_and_segment(array_tree, segment)?
+                } else {
+                    // Parse the flatbuffer from the segment itself.
+                    SerializedArray::try_from(segment)?
+                };
+                parts
+                    .decode(&dtype, row_count, &ctx, &session)
+                    .map_err(Arc::new)
+            }
+            .boxed()
+        })
     }
 }
 
@@ -265,12 +260,15 @@ mod test {
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
+    use super::FlatReader;
     use crate::LayoutReaderRef;
     use crate::LayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
@@ -636,6 +634,126 @@ mod test {
 
             let expected = PrimitiveArray::new(buffer![3i32, 4], Validity::AllValid).into_array();
             assert_arrays_eq!(result, expected, &mut ctx);
+        })
+    }
+
+    #[test]
+    fn flat_reader_releases_decoded_array_after_active_reads_drop() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let mut ctx = session.create_execution_ctx();
+            let requests = Arc::new(AtomicUsize::new(0));
+            let reader = counted_flat_reader(
+                &session,
+                buffer![10, 20, 30, 40].into_array(),
+                Arc::clone(&requests),
+            )
+            .await?;
+            let projection = root().bind(reader.dtype())?;
+            let flat = reader
+                .as_any()
+                .downcast_ref::<FlatReader>()
+                .vortex_expect("reader must be FlatReader");
+
+            // Full-range read returns the decoded array directly; the weak slot stays live while
+            // held and serves an overlapping read without re-requesting the segment.
+            let first = reader
+                .projection_evaluation(&(0..4), &projection, MaskFuture::new_true(4))?
+                .await?;
+            assert_eq!(requests.load(Ordering::Relaxed), 1);
+            assert!(
+                flat.array.is_live(),
+                "FlatReader must keep sharing the live decoded array while a caller holds it"
+            );
+
+            let second = reader
+                .projection_evaluation(&(0..4), &projection, MaskFuture::new_true(4))?
+                .await?;
+            assert_eq!(requests.load(Ordering::Relaxed), 1);
+            assert!(ArrayRef::ptr_eq(&first, &second));
+            assert_arrays_eq!(first, buffer![10, 20, 30, 40].into_array(), &mut ctx);
+            assert_arrays_eq!(second, buffer![10, 20, 30, 40].into_array(), &mut ctx);
+            drop((first, second));
+
+            assert!(
+                !flat.array.is_live(),
+                "FlatReader must not retain a strong reference after active reads drop"
+            );
+
+            // Concurrent subrange reads after drop still share a single segment request and
+            // release once dropped.
+            let a = reader.projection_evaluation(&(0..2), &projection, MaskFuture::new_true(2))?;
+            let b = reader.projection_evaluation(&(2..4), &projection, MaskFuture::new_true(2))?;
+            let (a, b) = futures::join!(a, b);
+            assert_arrays_eq!(a?, buffer![10, 20].into_array(), &mut ctx);
+            assert_arrays_eq!(b?, buffer![30, 40].into_array(), &mut ctx);
+            assert_eq!(requests.load(Ordering::Relaxed), 2);
+            assert!(
+                !flat.array.is_live(),
+                "FlatReader must release its weak slot once concurrent reads drop"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn flat_reader_recovers_after_error_and_cancellation() -> VortexResult<()> {
+        struct FlakySegments {
+            inner: Arc<TestSegments>,
+            attempts: Arc<AtomicUsize>,
+        }
+        impl SegmentSource for FlakySegments {
+            fn request(&self, id: SegmentId) -> SegmentFuture {
+                let n = self.attempts.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    Box::pin(async { Err(vortex_err!("transient read failure")) })
+                } else {
+                    self.inner.request(id)
+                }
+            }
+        }
+
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let mut ctx = session.create_execution_ctx();
+            let segments = Arc::new(TestSegments::default());
+            let (ptr, eof) = SequenceId::root().split();
+            let array = buffer![1, 2, 3, 4].into_array();
+            let layout = FlatLayoutStrategy::default()
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    array.to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await?;
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let flaky: Arc<dyn SegmentSource> = Arc::new(FlakySegments {
+                inner: segments,
+                attempts: Arc::clone(&attempts),
+            });
+            let reader = layout.new_reader("".into(), flaky, &session, &Default::default())?;
+            let projection = root().bind(reader.dtype())?;
+
+            // First read fails transiently; error must not be cached permanently.
+            let err = reader
+                .projection_evaluation(&(0..4), &projection, MaskFuture::new_true(4))?
+                .await;
+            assert!(err.is_err());
+
+            // Dropping an unpolled read (cancellation) must not wedge subsequent reads.
+            let cancelled =
+                reader.projection_evaluation(&(0..4), &projection, MaskFuture::new_true(4))?;
+            drop(cancelled);
+
+            // Follow-up read succeeds cleanly.
+            let recovered = reader
+                .projection_evaluation(&(0..4), &projection, MaskFuture::new_true(4))?
+                .await?;
+            assert_arrays_eq!(recovered, buffer![1, 2, 3, 4].into_array(), &mut ctx);
+            assert!(attempts.load(Ordering::Relaxed) >= 2);
+            Ok(())
         })
     }
 }
