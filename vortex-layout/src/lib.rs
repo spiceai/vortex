@@ -25,8 +25,15 @@ pub use reader::*;
 pub use reader_context::*;
 pub use serde::*;
 pub use strategy::*;
+use vortex_array::VTable as ArrayVTable;
+use vortex_array::arrays::Dict;
+use vortex_array::optimizer::kernels::ArrayKernelsExt;
+use vortex_session::VortexSession;
 use vortex_session::registry::Interner;
 pub use vtable::*;
+
+use crate::arrays::shared::Shared;
+use crate::arrays::shared::SharedDictTakeKernel;
 pub mod aliases;
 mod children;
 pub mod display;
@@ -47,3 +54,11 @@ mod test;
 mod vtable;
 
 pub type LayoutContext = Interner;
+
+/// Register `vortex-layout`'s session-scoped execute-parent kernels.
+pub fn initialize(session: &VortexSession) {
+    let kernels = session.kernels();
+    if !kernels.has_execute_parent(Dict.id(), Shared.id()) {
+        kernels.register_execute_parent_kernel(Dict.id(), Shared, SharedDictTakeKernel);
+    }
+}

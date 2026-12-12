@@ -18,6 +18,7 @@ use rand::rngs::StdRng;
 use rstest::rstest;
 use tempfile::tempdir;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::aggregate_fn::AggregateFnRef;
@@ -29,6 +30,7 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Dict;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
@@ -102,6 +104,8 @@ use vortex_io::session::RuntimeSession;
 use vortex_io::std_file::FileWrite;
 use vortex_layout::DynLayout;
 use vortex_layout::LayoutStrategy;
+use vortex_layout::arrays::shared::Shared;
+use vortex_layout::arrays::shared::SharedArrayExt;
 use vortex_layout::layouts::buffered::BufferedStrategy;
 use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::file_stats::AggregateStats;
@@ -114,6 +118,9 @@ use vortex_layout::scan::scan_builder::ScanBuilder;
 use vortex_layout::scan::split_by::DEFAULT_MAX_SPLIT_ROWS;
 use vortex_layout::scan::split_by::SplitBy;
 use vortex_layout::session::LayoutSession;
+use vortex_onpair::Config as OnPairConfig;
+use vortex_onpair::OnPair;
+use vortex_onpair::onpair_compress;
 use vortex_scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex_session::VortexSession;
 use vortex_zigzag::ZigZag;
@@ -3566,5 +3573,101 @@ async fn an_additional_sum_is_absent_when_a_chunk_overflows() -> VortexResult<()
 
     let (file_sum, _) = sum_and_string_max_written(vec![overflowing, other], vec![sum]).await?;
     assert!(file_sum.is_absent(), "got {file_sum:?}");
+    Ok(())
+}
+
+#[test]
+fn shared_dict_take_kernel_onpair_sparse_avoids_caching() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = VarBinArray::from_iter(
+        (0..2048).map(|i| {
+            Some(format!(
+                "service=api level=info request_id=req-{i:06} msg=ok"
+            ))
+        }),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    let encoded = onpair_compress(&raw, OnPairConfig::default(), &mut ctx)?;
+    assert!(encoded.is::<OnPair>());
+
+    let shared = Shared::new(encoded);
+    let codes =
+        PrimitiveArray::from_option_iter([Some(3u32), None, Some(1024), Some(2047)]).into_array();
+    let dict = DictArray::try_new(codes, shared.clone().into_array())?.into_array();
+
+    let canonical = dict.execute::<Canonical>(&mut ctx)?.into_array();
+    let expected = VarBinArray::from_iter(
+        [
+            Some("service=api level=info request_id=req-000003 msg=ok"),
+            None,
+            Some("service=api level=info request_id=req-001024 msg=ok"),
+            Some("service=api level=info request_id=req-002047 msg=ok"),
+        ],
+        DType::Utf8(Nullability::Nullable),
+    )
+    .into_array();
+    assert_arrays_eq!(canonical, expected, &mut ctx);
+    assert!(
+        shared.cached_array().is_none(),
+        "sparse OnPair take must not canonicalize and cache the full dictionary"
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_dict_take_kernel_onpair_small_declines_and_caches() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let raw = VarBinArray::from_iter(
+        (0..512).map(|i| {
+            Some(format!(
+                "service=api level=warn request_id=req-{i:06} msg=retry"
+            ))
+        }),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    let encoded = onpair_compress(&raw, OnPairConfig::default(), &mut ctx)?;
+    assert!(encoded.is::<OnPair>());
+
+    let shared = Shared::new(encoded);
+    let codes = PrimitiveArray::from_iter([0u32, 100, 250, 511]).into_array();
+    let dict = DictArray::try_new(codes, shared.clone().into_array())?.into_array();
+
+    // Below OnPair's 1,024-row gather threshold, OnPair::take declines and Shared falls back to
+    // canonicalizing and caching once so subsequent takes reuse the cached dictionary.
+    let canonical = dict.execute::<Canonical>(&mut ctx)?.into_array();
+    let expected = VarBinArray::from_iter(
+        [0, 100, 250, 511].map(|i| {
+            Some(format!(
+                "service=api level=warn request_id=req-{i:06} msg=retry"
+            ))
+        }),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    assert_arrays_eq!(canonical, expected, &mut ctx);
+    let cached = shared
+        .cached_array()
+        .expect("declining OnPair::take must populate Shared cache once")
+        .clone();
+
+    let codes2 = PrimitiveArray::from_iter([1u32, 510]).into_array();
+    let dict2 = DictArray::try_new(codes2, shared.clone().into_array())?.into_array();
+    let canonical2 = dict2.execute::<Canonical>(&mut ctx)?.into_array();
+    let expected2 = VarBinArray::from_iter(
+        [1, 510].map(|i| {
+            Some(format!(
+                "service=api level=warn request_id=req-{i:06} msg=retry"
+            ))
+        }),
+        DType::Utf8(Nullability::NonNullable),
+    )
+    .into_array();
+    assert_arrays_eq!(canonical2, expected2, &mut ctx);
+    assert!(ArrayRef::ptr_eq(
+        shared.cached_array().expect("cached array stays populated"),
+        &cached
+    ));
     Ok(())
 }

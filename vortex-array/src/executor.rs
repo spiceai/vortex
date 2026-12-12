@@ -445,6 +445,17 @@ impl ExecutionCtx {
         self
     }
 
+    /// Run any registered execute-parent kernels for `(parent, child)` at `slot_idx`.
+    pub fn execute_parent(
+        &mut self,
+        parent: &ArrayRef,
+        child: &ArrayRef,
+        slot_idx: usize,
+    ) -> VortexResult<Option<ArrayRef>> {
+        let kernels = Arc::clone(&self.execute_parent_kernels);
+        execute_parent_for_child("delegate", parent, child, slot_idx, &kernels, self)
+    }
+
     /// Log an execution step at the current depth.
     ///
     /// Steps are accumulated and dumped as a single trace on Drop at DEBUG level.

@@ -177,7 +177,8 @@ jobs:
 
   bench-codspeed-python:
     name: "Benchmark with Codspeed (Python)"
-    if: github.event.pull_request.draft != true
+    # Reporting a benchmark run needs CODSPEED_TOKEN, which only upstream holds.
+    if: github.event.pull_request.draft != true && github.repository == 'vortex-data/vortex'
     timeout-minutes: 45
     runs-on: >-
       ${{ github.repository == 'vortex-data/vortex'
