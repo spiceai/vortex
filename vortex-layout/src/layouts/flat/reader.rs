@@ -23,7 +23,7 @@ use vortex_error::VortexResult;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
-use crate::layouts::SharedArrayFuture;
+use crate::layouts::WeakArrayFuture;
 use crate::layouts::WeakArraySlot;
 use crate::layouts::flat::FlatLayout;
 use crate::reader::LayoutReader;
@@ -62,8 +62,13 @@ impl FlatReader {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_array_live(&self) -> bool {
+        self.array.is_live()
+    }
+
     /// Register the segment request and return a future that would resolve into the deserialised array.
-    fn array_future(&self) -> SharedArrayFuture {
+    fn array_future(&self) -> WeakArrayFuture {
         self.array.get_or_init(|| {
             let row_count = usize::try_from(self.layout.row_count())
                 .vortex_expect("row count must fit in usize");
@@ -142,7 +147,7 @@ impl LayoutReader for FlatReader {
             // TODO(ngates): if the mask density is low enough, or if the mask is dense within a range
             //  (as often happens with zone map pruning), then we could slice/filter the array prior
             //  to evaluating the expression.
-            let mut array = array.clone().await?;
+            let mut array = array.await?;
             let mask = mask.await?;
 
             // Slice the array based on the row mask.
@@ -205,7 +210,7 @@ impl LayoutReader for FlatReader {
                 return Ok(Canonical::empty(expr.dtype()).into_array());
             }
 
-            let mut array = array.clone().await?;
+            let mut array = array.await?;
 
             // Slice the array based on the row mask.
             if row_range.start > 0 || row_range.end < array.len() {
