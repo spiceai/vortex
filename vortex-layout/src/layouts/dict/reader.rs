@@ -25,6 +25,7 @@ use vortex_array::expr::bound::pack as bound_pack;
 use vortex_array::expr::root;
 use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::scalar_fn::is_negative_cost;
+use vortex_error::SharedVortexResult;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -40,7 +41,7 @@ use crate::LayoutReaderRef;
 use crate::RowSplits;
 use crate::SplitRange;
 use crate::arrays::shared::Shared;
-use crate::layouts::SharedArrayFuture;
+use crate::layouts::WeakArrayFuture;
 use crate::layouts::WeakArraySlot;
 use crate::segments::SegmentSource;
 
@@ -100,7 +101,7 @@ impl DictReader {
         })
     }
 
-    fn values_array(&self) -> SharedArrayFuture {
+    fn values_array(&self) -> WeakArrayFuture {
         self.values_array.get_or_init(|| {
             let values_len = self.values_len;
             let root = root()
@@ -120,9 +121,9 @@ impl DictReader {
     }
 
     // This is the dict values array without canonicalization, if not already canonical
-    fn values_array_uncanonical(&self) -> SharedArrayFuture {
+    fn values_array_uncanonical(&self) -> BoxFuture<'static, SharedVortexResult<ArrayRef>> {
         if let Some(shared) = self.values_array.get() {
-            return shared;
+            return shared.boxed();
         }
         let values_len = self.values_len;
         let root = root()
@@ -137,10 +138,9 @@ impl DictReader {
             .vortex_expect("must construct dict values array evaluation")
             .map_err(Arc::new)
             .boxed()
-            .shared()
     }
 
-    fn values_eval(&self, expr: BoundExpression) -> SharedArrayFuture {
+    fn values_eval(&self, expr: BoundExpression) -> WeakArrayFuture {
         // This is unsound since we cannot be sure that all the values are referenced in the query
         // after applying the filter, so if the expression is fallible this might fail when it
         // shouldn't.
@@ -307,34 +307,33 @@ impl LayoutReader for DictReader {
 
         let (expr_outer, expr_inner) = split_expression_for_pushdown(expr)?;
 
-        let values_eval = if let Some(inner) = expr_inner {
-            // "outer" takes a struct field with PUSHDOWN_ANNOTATION name, so
-            // pack inner with this name as well
-            let inner = bound_pack([(PUSHDOWN_ANNOTATION, inner)], Nullability::NonNullable);
+        let values_eval: BoxFuture<'static, VortexResult<ArrayRef>> =
+            if let Some(inner) = expr_inner {
+                // "outer" takes a struct field with PUSHDOWN_ANNOTATION name, so
+                // pack inner with this name as well
+                let inner = bound_pack([(PUSHDOWN_ANNOTATION, inner)], Nullability::NonNullable);
 
-            // We can't use values_eval as it uses values_array_uncanonical
-            // which in turn gets populated from self.values. If
-            // self.values_array() is called first, it will populate
-            // self.values with uncompressed data. Supply uncached data
-            let values_len = self.values_len;
-            let values_root = root().bind(self.values.dtype())?;
-            self.values
-                .projection_evaluation(
-                    &(0..values_len as u64),
-                    &values_root,
-                    MaskFuture::new_true(values_len),
-                )
-                .vortex_expect("must construct dict values array evaluation")
-                .map_err(Arc::new)
-                .map(move |array| Ok(Shared::new(array?.apply_bound(&inner)?).into_array()))
-                .boxed()
-                .shared()
-        } else {
-            self.values_array()
-        };
+                // We can't use values_eval as it uses values_array_uncanonical
+                // which in turn gets populated from self.values. If
+                // self.values_array() is called first, it will populate
+                // self.values with uncompressed data. Supply uncached data
+                let values_len = self.values_len;
+                let values_root = root().bind(self.values.dtype())?;
+                self.values
+                    .projection_evaluation(
+                        &(0..values_len as u64),
+                        &values_root,
+                        MaskFuture::new_true(values_len),
+                    )
+                    .vortex_expect("must construct dict values array evaluation")
+                    .map(move |array| Ok(Shared::new(array?.apply_bound(&inner)?).into_array()))
+                    .boxed()
+            } else {
+                self.values_array().map_err(VortexError::from).boxed()
+            };
         let all_values_referenced = self.layout.has_all_values_referenced();
         Ok(async move {
-            let (values, codes) = try_join!(values_eval.map_err(VortexError::from), codes_eval)?;
+            let (values, codes) = try_join!(values_eval, codes_eval)?;
 
             // SAFETY: Layout was validated at write time.
             //  * The codes dtype is guaranteed to be an integer type from the layout

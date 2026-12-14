@@ -3,13 +3,19 @@
 
 //! A collection of built-in layouts for Vortex
 
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Context;
+use std::task::Poll;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::future::Shared;
 use futures::future::WeakShared;
 use parking_lot::Mutex;
+use pin_project_lite::pin_project;
 use vortex_array::ArrayRef;
 use vortex_array::WeakArrayRef;
 use vortex_error::SharedVortexResult;
@@ -34,6 +40,106 @@ pub mod zoned;
 pub(crate) type SharedArrayFutureInner = BoxFuture<'static, SharedVortexResult<ArrayRef>>;
 pub type SharedArrayFuture = Shared<SharedArrayFutureInner>;
 
+thread_local! {
+    static ACTIVE_FILTER_PIN: RefCell<Option<FilterArrayPin>> = const { RefCell::new(None) };
+}
+
+struct FilterPinGuard {
+    previous: Option<FilterArrayPin>,
+}
+
+impl FilterPinGuard {
+    fn enter(pin: &FilterArrayPin) -> Self {
+        let previous = ACTIVE_FILTER_PIN.with(|cell| cell.borrow_mut().replace(pin.clone()));
+        Self { previous }
+    }
+}
+
+impl Drop for FilterPinGuard {
+    fn drop(&mut self) {
+        ACTIVE_FILTER_PIN.with(|cell| {
+            *cell.borrow_mut() = self.previous.take();
+        });
+    }
+}
+
+fn retain_in_active_filter_pin(array: &ArrayRef) {
+    ACTIVE_FILTER_PIN.with(|cell| {
+        if let Some(pin) = cell.borrow().as_ref() {
+            pin.retain(array);
+        }
+    });
+}
+
+/// Pins decoded arrays resolved from layout reader slots while polling filter futures, keeping
+/// them alive until the pin is dropped.
+///
+/// Hold one pin per split across sequential filter conjuncts and projection evaluation so a
+/// filtered column that is evaluated again or projected in the same split reuses its decoded
+/// array without retaining output-only projected columns or holding arrays past the split.
+#[derive(Clone, Default)]
+pub struct FilterArrayPin(Arc<Mutex<Vec<ArrayRef>>>);
+
+impl FilterArrayPin {
+    /// Creates an empty split-scoped pin.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wraps a filter future so decoded arrays resolved while it is polled remain pinned for the
+    /// lifetime of this [`FilterArrayPin`].
+    pub fn record<F: Future>(&self, future: F) -> RecordFilterArrays<F> {
+        RecordFilterArrays {
+            pin: self.clone(),
+            future,
+        }
+    }
+
+    fn retain(&self, array: &ArrayRef) {
+        let mut arrays = self.0.lock();
+        if !arrays
+            .iter()
+            .any(|existing| ArrayRef::ptr_eq(existing, array))
+        {
+            arrays.push(array.clone());
+        }
+    }
+}
+
+pin_project! {
+    /// Future returned by [`FilterArrayPin::record`].
+    pub struct RecordFilterArrays<F> {
+        pin: FilterArrayPin,
+        #[pin]
+        future: F,
+    }
+}
+
+impl<F: Future> Future for RecordFilterArrays<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let _guard = FilterPinGuard::enter(this.pin);
+        this.future.poll(cx)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct WeakArrayFuture(SharedArrayFuture);
+
+impl Future for WeakArrayFuture {
+    type Output = SharedVortexResult<ArrayRef>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let poll = Pin::new(&mut self.0).poll(cx);
+        if let Poll::Ready(Ok(array)) = &poll {
+            retain_in_active_filter_pin(array);
+        }
+        poll
+    }
+}
+
 enum WeakArrayState {
     InFlight(WeakShared<SharedArrayFutureInner>),
     Resolved(WeakArrayRef),
@@ -55,7 +161,7 @@ impl WeakArraySlot {
         Self::default()
     }
 
-    pub(crate) fn get(&self) -> Option<SharedArrayFuture> {
+    pub(crate) fn get(&self) -> Option<WeakArrayFuture> {
         let mut guard = self.0.lock();
         Self::upgrade_locked(&mut guard)
     }
@@ -63,7 +169,7 @@ impl WeakArraySlot {
     pub(crate) fn get_or_init(
         &self,
         init: impl FnOnce() -> SharedArrayFutureInner,
-    ) -> SharedArrayFuture {
+    ) -> WeakArrayFuture {
         let mut guard = self.0.lock();
         if let Some(existing) = Self::upgrade_locked(&mut guard) {
             return existing;
@@ -86,7 +192,7 @@ impl WeakArraySlot {
         .boxed()
         .shared();
         guard.state = shared.downgrade().map(WeakArrayState::InFlight);
-        shared
+        WeakArrayFuture(shared)
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -102,17 +208,19 @@ impl WeakArraySlot {
         live
     }
 
-    fn upgrade_locked(guard: &mut WeakArraySlotInner) -> Option<SharedArrayFuture> {
+    fn upgrade_locked(guard: &mut WeakArraySlotInner) -> Option<WeakArrayFuture> {
         match guard.state.as_ref() {
             Some(WeakArrayState::InFlight(weak)) => match weak.upgrade() {
-                Some(shared) => Some(shared),
+                Some(shared) => Some(WeakArrayFuture(shared)),
                 None => {
                     guard.state = None;
                     None
                 }
             },
             Some(WeakArrayState::Resolved(weak)) => match weak.upgrade() {
-                Some(array) => Some(futures::future::ready(Ok(array)).boxed().shared()),
+                Some(array) => Some(WeakArrayFuture(
+                    futures::future::ready(Ok(array)).boxed().shared(),
+                )),
                 None => {
                     guard.state = None;
                     None
