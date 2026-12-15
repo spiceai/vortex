@@ -329,15 +329,14 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 let tasks = stream::iter(work).map(move |work| {
                     let ctx = Arc::clone(&ctx);
                     let map_fn = Arc::clone(&map_fn);
-                    handle.spawn_nested(move |handle| async move {
-                        let task = handle
-                            .spawn_cpu(move || match work {
-                                SplitWork::Exec(row_mask) => split_exec(&ctx, row_mask),
-                                SplitWork::Projection(row_range, mask) => {
-                                    split_projection(&ctx, &row_range, mask)
-                                }
-                            })
-                            .await?;
+                    // EXPERIMENT: one task per split, built inside it (no nested CPU task).
+                    handle.spawn(async move {
+                        let task = match work {
+                            SplitWork::Exec(row_mask) => split_exec(&ctx, row_mask),
+                            SplitWork::Projection(row_range, mask) => {
+                                split_projection(&ctx, &row_range, mask)
+                            }
+                        }?;
                         map_split(task, &map_fn).await
                     })
                 });
