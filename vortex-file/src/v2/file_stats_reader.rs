@@ -16,7 +16,9 @@ use vortex_array::dtype::FieldMask;
 use vortex_array::expr::BoundExpression;
 use vortex_array::expr::ExactBoundExpr;
 use vortex_array::scalar_fn::fns::dynamic::DynamicExprUpdates;
+use vortex_error::VortexError;
 use vortex_error::VortexResult;
+use vortex_error::vortex_err;
 use vortex_layout::ArrayFuture;
 use vortex_layout::LayoutReader;
 use vortex_layout::LayoutReaderRef;
@@ -34,11 +36,12 @@ use crate::pruning::is_satisfied_by_file_stats;
 ///
 /// This reader wraps an inner `LayoutReader` and intercepts `pruning_evaluation` calls.
 /// When file-level stats prove that a filter expression is false for the entire file,
-/// it returns an all-false mask immediately — avoiding all downstream I/O.
+/// it returns an all-false mask, avoiding all downstream I/O.
 ///
-/// File-level proofs are cached per expression until the dynamic producer changes. Falsification
-/// is checked when pruning is polled; satisfaction is checked after the input mask resolves and
-/// bypasses downstream filter evaluation.
+/// Pruning futures cache file-level proofs per expression. Later pruning requests can reuse a
+/// completed static proof immediately. Dynamic proofs are rechecked when polled if the producer
+/// changes. Satisfaction is checked after the input mask resolves and can bypass downstream
+/// filter evaluation.
 pub struct FileStatsLayoutReader {
     child: LayoutReaderRef,
     file_stats: FileStatistics,
@@ -66,6 +69,11 @@ impl FileStatsLayoutReader {
     pub fn file_stats(&self) -> &FileStatistics {
         &self.file_stats
     }
+}
+
+/// A mask that reports `err` when it is polled, as a pruning future that failed would.
+fn failed_mask(len: usize, err: VortexError) -> MaskFuture {
+    MaskFuture::new(len, async move { Err(err) })
 }
 
 impl LayoutReader for FileStatsLayoutReader {
@@ -96,6 +104,32 @@ impl LayoutReader for FileStatsLayoutReader {
         expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
+        let len = mask.len();
+        // Splits of a scan share the bound tree, so they share a cache key.
+        let cached = self
+            .prune_cache
+            .get(&ExactBoundExpr(expr.clone()))
+            .map(|proof| (proof.updates.is_none(), proof.latest));
+        match cached {
+            Some((true, Some((_, true)))) => return Ok(MaskFuture::ready(Mask::new_false(len))),
+            Some((true, Some((_, false)))) => {
+                // Defer child errors to the poll so pruning probes leave them to the split. The
+                // child's mask is returned unwrapped, so check here the length the future below
+                // checks when it wraps it.
+                return Ok(match self.child.pruning_evaluation(row_range, expr, mask) {
+                    Err(err) => failed_mask(len, err),
+                    Ok(future) if future.len() != len => failed_mask(
+                        len,
+                        vortex_err!(
+                            "Expected child pruning mask length {len}, got {}",
+                            future.len()
+                        ),
+                    ),
+                    Ok(future) => future,
+                });
+            }
+            _ => {}
+        }
         let child = Arc::clone(&self.child);
         let file_stats = self.file_stats.clone();
         let session = self.session.clone();
@@ -206,6 +240,7 @@ mod tests {
     use std::fmt::Formatter;
     use std::sync::Arc;
     use std::sync::LazyLock;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -240,6 +275,7 @@ mod tests {
     use vortex_array::scalar_fn::fns::dynamic_expression::input_field_name;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_bail;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
@@ -278,7 +314,7 @@ mod tests {
     }
 
     #[derive(Debug, Default)]
-    struct LivePredicate(AtomicU64);
+    struct LivePredicate(AtomicU64, AtomicUsize);
 
     impl Display for LivePredicate {
         fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
@@ -288,6 +324,7 @@ mod tests {
 
     impl DynamicExpressionSource for LivePredicate {
         fn generation(&self) -> u64 {
+            self.1.fetch_add(1, Ordering::SeqCst);
             self.0.load(Ordering::SeqCst)
         }
 
@@ -614,6 +651,299 @@ mod tests {
             let result = reader.pruning_evaluation(&(0..5), &expr, mask)?.await?;
             assert_eq!(result, Mask::new_false(5));
 
+            Ok(())
+        })
+    }
+
+    /// Counts the child's `pruning_evaluation` and `row_count` calls, so a test sees whether a
+    /// call happened before the returned future was polled, and can make pruning fail or return a
+    /// mask of the wrong length.
+    struct CountingReader {
+        inner: LayoutReaderRef,
+        pruning_calls: AtomicUsize,
+        row_count_calls: AtomicUsize,
+        fail_pruning: AtomicBool,
+        wrong_mask_length: AtomicBool,
+    }
+
+    impl LayoutReader for CountingReader {
+        fn name(&self) -> &Arc<str> {
+            self.inner.name()
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn dtype(&self) -> &DType {
+            self.inner.dtype()
+        }
+
+        fn row_count(&self) -> u64 {
+            self.row_count_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.row_count()
+        }
+
+        fn register_splits(
+            &self,
+            field_mask: &[FieldMask],
+            split_range: &SplitRange,
+            splits: &mut RowSplits,
+        ) -> VortexResult<()> {
+            self.inner.register_splits(field_mask, split_range, splits)
+        }
+
+        fn pruning_evaluation(
+            &self,
+            row_range: &Range<u64>,
+            expr: &BoundExpression,
+            mask: Mask,
+        ) -> VortexResult<MaskFuture> {
+            self.pruning_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_pruning.load(Ordering::SeqCst) {
+                vortex_bail!("child pruning failed");
+            }
+            if self.wrong_mask_length.load(Ordering::SeqCst) {
+                return Ok(MaskFuture::ready(Mask::new_false(0)));
+            }
+            self.inner.pruning_evaluation(row_range, expr, mask)
+        }
+
+        fn filter_evaluation(
+            &self,
+            row_range: &Range<u64>,
+            expr: &BoundExpression,
+            mask: MaskFuture,
+        ) -> VortexResult<MaskFuture> {
+            self.inner.filter_evaluation(row_range, expr, mask)
+        }
+
+        fn projection_evaluation(
+            &self,
+            row_range: &Range<u64>,
+            expr: &BoundExpression,
+            mask: MaskFuture,
+        ) -> VortexResult<ArrayFuture> {
+            self.inner.projection_evaluation(row_range, expr, mask)
+        }
+    }
+
+    /// A session of the test's own: `with_handle` on a clone of the shared `SESSION` sets the
+    /// handle for every test that shares it.
+    fn own_session(handle: vortex_io::runtime::Handle) -> VortexSession {
+        VortexSession::empty()
+            .with::<LayoutSession>()
+            .with::<RuntimeSession>()
+            .with_handle(handle)
+    }
+
+    async fn counting_reader(
+        session: &VortexSession,
+        values: vortex_buffer::Buffer<i32>,
+        file_stats: FileStatistics,
+    ) -> VortexResult<(FileStatsLayoutReader, Arc<CountingReader>)> {
+        let ctx = ArrayContext::empty();
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let struct_array = StructArray::from_fields([("col", values.into_array())].as_slice())?;
+        let strategy = TableStrategy::new(
+            Arc::new(FlatLayoutStrategy::default()),
+            Arc::new(FlatLayoutStrategy::default()),
+        );
+        let layout = strategy
+            .write_stream(
+                ctx.into(),
+                Arc::<TestSegments>::clone(&segments),
+                struct_array.into_array().to_array_stream().sequenced(ptr),
+                eof,
+                session,
+            )
+            .await?;
+        let counting = Arc::new(CountingReader {
+            inner: layout.new_reader("".into(), segments, session, &Default::default())?,
+            pruning_calls: AtomicUsize::new(0),
+            row_count_calls: AtomicUsize::new(0),
+            fail_pruning: AtomicBool::new(false),
+            wrong_mask_length: AtomicBool::new(false),
+        });
+        let reader = FileStatsLayoutReader::new(
+            Arc::clone(&counting) as LayoutReaderRef,
+            file_stats,
+            session.clone(),
+        );
+        Ok((reader, counting))
+    }
+
+    #[test]
+    fn a_static_proof_is_answered_without_a_per_split_future() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = own_session(handle);
+            let (reader, child) =
+                counting_reader(&session, buffer![1i32, 2, 3, 4, 5], test_file_stats(0, 100))
+                    .await?;
+
+            let pruned = gt(get_item("col", root()), lit(200i32)).bind(reader.dtype())?;
+            let cold = reader.pruning_evaluation(&(0..5), &pruned, Mask::new_true(5))?;
+            assert_eq!(cold.peek(), None, "the cold proof runs when polled");
+            assert_eq!(cold.await?, Mask::new_false(5));
+            let warm = reader.pruning_evaluation(&(0..5), &pruned, Mask::new_true(5))?;
+            assert_eq!(
+                warm.peek(),
+                Some(&Mask::new_false(5)),
+                "the cached proof is ready"
+            );
+            assert_eq!(child.pruning_calls.load(Ordering::SeqCst), 0);
+
+            let kept = gt(get_item("col", root()), lit(2i32)).bind(reader.dtype())?;
+            let cold = reader.pruning_evaluation(&(0..5), &kept, Mask::new_true(5))?;
+            assert_eq!(cold.peek(), None);
+            assert_eq!(child.pruning_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(cold.await?, Mask::new_true(5));
+            assert_eq!(child.pruning_calls.load(Ordering::SeqCst), 1);
+            let warm = reader.pruning_evaluation(&(0..5), &kept, Mask::new_true(5))?;
+            assert_eq!(child.pruning_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(warm.await?, Mask::new_true(5));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_cold_dynamic_pruning_request_leaves_the_producer_untouched() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = own_session(handle);
+            let (reader, _) =
+                counting_reader(&session, buffer![1i32, 2, 3, 4, 5], test_file_stats(0, 100))
+                    .await?;
+            let producer = Arc::new(LivePredicate::default());
+            producer.0.store(3, Ordering::SeqCst);
+            let expr = dynamic_expression(
+                Arc::clone(&producer) as Arc<dyn DynamicExpressionSource>,
+                [get_item("col", root())],
+            )
+            .bind(reader.dtype())?;
+
+            assert_eq!(producer.1.load(Ordering::SeqCst), 0);
+            let mask = reader.pruning_evaluation(&(0..5), &expr, Mask::new_true(5))?;
+            assert_eq!(
+                producer.1.load(Ordering::SeqCst),
+                0,
+                "the request must not read the producer"
+            );
+            assert_eq!(mask.peek(), None);
+            assert_eq!(mask.await?, Mask::new_false(5));
+            assert!(producer.1.load(Ordering::SeqCst) > 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_cached_kept_file_rejects_a_wrong_length_child_mask() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = own_session(handle);
+            let (reader, child) =
+                counting_reader(&session, buffer![1i32, 2, 3, 4, 5], test_file_stats(0, 100))
+                    .await?;
+            let kept = gt(get_item("col", root()), lit(2i32)).bind(reader.dtype())?;
+            let warmup = reader.pruning_evaluation(&(0..5), &kept, Mask::new_true(5))?;
+            assert_eq!(warmup.await?, Mask::new_true(5));
+
+            child.wrong_mask_length.store(true, Ordering::SeqCst);
+            let mask = reader.pruning_evaluation(&(0..5), &kept, Mask::new_true(5))?;
+            let err = mask.await.expect_err("a wrong-length child mask must fail");
+            assert!(
+                err.to_string()
+                    .contains("Expected child pruning mask length 5, got 0"),
+                "unexpected error: {err}"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_failed_static_proof_is_not_cached_and_fails_the_scan() -> VortexResult<()> {
+        use vortex_array::expr::cast;
+        use vortex_array::stream::ArrayStreamExt as _;
+        use vortex_layout::scan::scan_builder::ScanBuilder;
+
+        block_on(|handle| async {
+            let session = own_session(handle);
+            // The statistics overflow u8, while all five rows can be cast.
+            let (reader, child) = counting_reader(
+                &session,
+                buffer![1i32, 2, 3, 4, 5],
+                test_file_stats(-1, 1000),
+            )
+            .await?;
+            let reader = Arc::new(reader);
+            let expr = gt(
+                cast(
+                    get_item("col", root()),
+                    DType::Primitive(PType::U8, Nullability::NonNullable),
+                ),
+                lit(2u8),
+            )
+            .bind(reader.dtype())?;
+            let key = ExactBoundExpr(expr.clone());
+
+            for (proof_attempts, expected) in [(1, None), (2, Some(None))] {
+                let mask = reader.pruning_evaluation(&(0..5), &expr, Mask::new_true(5))?;
+                assert_eq!(
+                    reader.prune_cache.get(&key).map(|proof| proof.latest),
+                    expected,
+                    "the request must leave proof evaluation to the future"
+                );
+                assert_eq!(
+                    child.row_count_calls.load(Ordering::SeqCst),
+                    proof_attempts - 1
+                );
+                let err = mask.await.expect_err("the file statistics cannot be cast");
+                assert_eq!(child.row_count_calls.load(Ordering::SeqCst), proof_attempts);
+                assert!(
+                    err.to_string().contains("Cannot cast i32 to u8"),
+                    "unexpected error: {err}"
+                );
+                assert_eq!(
+                    reader.prune_cache.get(&key).map(|proof| proof.latest),
+                    Some(None)
+                );
+            }
+
+            let scan = ScanBuilder::new(session.clone(), Arc::clone(&reader) as LayoutReaderRef)
+                .with_filter(expr)
+                .with_limit(1)
+                .into_array_stream()?
+                .read_all()
+                .await;
+            let err = scan.expect_err("the scan must report the proof error");
+            assert!(
+                err.to_string().contains("Cannot cast i32 to u8"),
+                "unexpected error: {err}"
+            );
+
+            let kept = gt(get_item("col", root()), lit(2i32)).bind(reader.dtype())?;
+            let mask = reader.pruning_evaluation(&(0..5), &kept, Mask::new_true(5))?;
+            assert_eq!(mask.await?, Mask::new_true(5));
+            child.fail_pruning.store(true, Ordering::SeqCst);
+            let mask = reader.pruning_evaluation(&(0..5), &kept, Mask::new_true(5))?;
+            let err = mask
+                .await
+                .expect_err("the warm mask must report the child error");
+            assert!(
+                err.to_string().contains("child pruning failed"),
+                "unexpected error: {err}"
+            );
+
+            let scan = ScanBuilder::new(session, reader)
+                .with_filter(kept)
+                .with_limit(1)
+                .into_array_stream()?
+                .read_all()
+                .await;
+            let err = scan.expect_err("the scan must report the child error");
+            assert!(
+                err.to_string().contains("child pruning failed"),
+                "unexpected error: {err}"
+            );
             Ok(())
         })
     }
