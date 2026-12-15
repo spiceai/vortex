@@ -60,6 +60,7 @@ use vortex_array::expr::eq;
 use vortex_array::expr::get_item;
 use vortex_array::expr::gt;
 use vortex_array::expr::gt_eq;
+use vortex_array::expr::is_not_null;
 use vortex_array::expr::lit;
 use vortex_array::expr::lt;
 use vortex_array::expr::lt_eq;
@@ -3669,5 +3670,86 @@ fn shared_dict_take_kernel_onpair_small_declines_and_caches() -> VortexResult<()
         shared.cached_array().expect("cached array stays populated"),
         &cached
     ));
+    Ok(())
+}
+
+/// A filter's rows from a file its statistics prune, a file they leave to the data, and a file
+/// they prove the filter true for, against the rows a plain null check keeps.
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn a_static_filter_returns_the_matching_rows_whatever_the_file_statistics_prove()
+-> VortexResult<()> {
+    // (case, values, statistics prove the filter false, statistics prove it true)
+    for (case, values, falsified, satisfied) in [
+        ("pruned", vec![None; 10], true, false),
+        (
+            "read",
+            (0..10).map(|v| (v % 3 != 0).then_some(v)).collect(),
+            false,
+            false,
+        ),
+        (
+            "satisfied",
+            (0..10).map(Some).collect::<Vec<_>>(),
+            false,
+            true,
+        ),
+    ] {
+        let chunks = values
+            .chunks(4)
+            .map(|chunk| {
+                StructArray::try_from_iter([(
+                    "col",
+                    PrimitiveArray::from_option_iter(chunk.iter().copied()),
+                )])
+                .map(IntoArray::into_array)
+            })
+            .collect::<VortexResult<Vec<_>>>()?;
+        let dtype = chunks[0].dtype().clone();
+        let mut buf = ByteBufferMut::empty();
+        SESSION
+            .write_options()
+            .write(
+                &mut buf,
+                ChunkedArray::try_new(chunks, dtype)?
+                    .into_array()
+                    .to_array_stream(),
+            )
+            .await?;
+        let file = SESSION.open_options().open_buffer(buf)?;
+        assert!(
+            file.layout_reader()?
+                .as_any()
+                .is::<crate::v2::FileStatsLayoutReader>(),
+            "{case}: the file is read through its statistics"
+        );
+
+        let filter = bind_scan_expr(&file, is_not_null(get_item("col", root())));
+        let stats = file
+            .file_stats()
+            .vortex_expect("the writer records file statistics");
+        let row_count = file.row_count();
+        assert_eq!(
+            (
+                crate::pruning::is_falsified_by_file_stats(&filter, row_count, stats, &SESSION)?,
+                crate::pruning::is_satisfied_by_file_stats(&filter, row_count, stats, &SESSION)?,
+            ),
+            (falsified, satisfied),
+            "{case}: what the statistics prove"
+        );
+
+        let expected = values.iter().flatten().copied().map(Some);
+        let result = file
+            .scan()?
+            .with_filter(filter)
+            .into_array_stream()?
+            .read_all()
+            .await?;
+        assert_arrays_eq!(
+            result,
+            StructArray::try_from_iter([("col", PrimitiveArray::from_option_iter(expected))])?,
+            &mut SESSION.create_execution_ctx()
+        );
+    }
     Ok(())
 }
