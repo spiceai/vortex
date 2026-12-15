@@ -3679,24 +3679,26 @@ fn shared_dict_take_kernel_onpair_small_declines_and_caches() -> VortexResult<()
 #[cfg_attr(miri, ignore)]
 async fn a_static_filter_returns_the_matching_rows_whatever_the_file_statistics_prove()
 -> VortexResult<()> {
+    // Enough rows for more than one split, so later splits answer from the proof the first cached.
+    const ROWS: i32 = 200_000;
     // (case, values, statistics prove the filter false, statistics prove it true)
     for (case, values, falsified, satisfied) in [
-        ("pruned", vec![None; 10], true, false),
+        ("pruned", vec![None; ROWS as usize], true, false),
         (
             "read",
-            (0..10).map(|v| (v % 3 != 0).then_some(v)).collect(),
+            (0..ROWS).map(|v| (v % 3 != 0).then_some(v)).collect(),
             false,
             false,
         ),
         (
             "satisfied",
-            (0..10).map(Some).collect::<Vec<_>>(),
+            (0..ROWS).map(Some).collect::<Vec<_>>(),
             false,
             true,
         ),
     ] {
         let chunks = values
-            .chunks(4)
+            .chunks(8192)
             .map(|chunk| {
                 StructArray::try_from_iter([(
                     "col",

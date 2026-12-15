@@ -113,7 +113,9 @@ impl LayoutReader for FileStatsLayoutReader {
         match cached {
             Some((true, Some((_, true)))) => return Ok(MaskFuture::ready(Mask::new_false(len))),
             Some((true, Some((_, false)))) => {
-                // Defer child errors to the poll so pruning probes leave them to the split.
+                // Defer child errors to the poll so pruning probes leave them to the split. The
+                // child's mask is returned unwrapped, so check here the length the future below
+                // checks when it wraps it.
                 return Ok(match self.child.pruning_evaluation(row_range, expr, mask) {
                     Err(err) => failed_mask(len, err),
                     Ok(future) if future.len() != len => failed_mask(
@@ -653,8 +655,9 @@ mod tests {
         })
     }
 
-    /// Counts the child's `pruning_evaluation` calls, so a test sees whether the call happened
-    /// before the returned future was polled, and can make the call fail.
+    /// Counts the child's `pruning_evaluation` and `row_count` calls, so a test sees whether a
+    /// call happened before the returned future was polled, and can make pruning fail or return a
+    /// mask of the wrong length.
     struct CountingReader {
         inner: LayoutReaderRef,
         pruning_calls: AtomicUsize,
