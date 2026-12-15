@@ -941,10 +941,14 @@ mod test {
     }
 
     #[rstest]
-    #[case::eager(false)]
-    #[case::filtered_limit(true)]
+    #[case::eager(false, false)]
+    #[case::prepared(false, true)]
+    #[case::filtered_limit(true, true)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn scan_constructs_tasks_off_the_poller(#[case] filtered: bool) -> VortexResult<()> {
+    async fn scan_constructs_tasks_off_the_poller(
+        #[case] filtered: bool,
+        #[case] prepared: bool,
+    ) -> VortexResult<()> {
         let gate = Arc::new(Mutex::new(()));
         let guard = gate.lock();
         let calls = Arc::new(AtomicUsize::new(0));
@@ -959,15 +963,15 @@ mod test {
         let session = session_with_handle(runtime.handle());
         let filter = is_not_null(root()).bind(reader.dtype())?;
         let builder = ScanBuilder::new(session, reader);
-        let mut stream = if filtered {
+        let mut stream = match (filtered, prepared) {
             // Drive the prepared stream directly so its first poll must construct a split.
-            builder
+            (true, _) => builder
                 .with_filter(filter)
                 .with_limit(1)
                 .prepare()?
-                .execute_stream(None)?
-        } else {
-            builder.into_stream()?.boxed()
+                .execute_stream(None)?,
+            (false, true) => builder.prepare()?.execute_stream(None)?,
+            (false, false) => builder.into_stream()?.boxed(),
         };
 
         let (poll_send, poll_recv) = mpsc::channel();

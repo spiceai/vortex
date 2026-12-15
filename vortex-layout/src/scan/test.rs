@@ -291,6 +291,9 @@ impl LayoutReader for TestLayoutReader {
         Ok(Box::pin(async move {
             let mask = mask.await;
             if let Some(probe) = &split_probe {
+                // A registered read stays outstanding for at least one turn of the runtime, as
+                // real I/O does, so splits admitted together are seen registered together.
+                yield_once().await;
                 probe.complete();
             }
             let mask = mask?;
@@ -313,6 +316,21 @@ impl LayoutReader for TestLayoutReader {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// Return `Pending` once, waking immediately, so other ready tasks run before this one resumes.
+async fn yield_once() {
+    let mut yielded = false;
+    futures::future::poll_fn(move |cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 pub fn keep_all(_: u64) -> bool {
@@ -340,15 +358,6 @@ where
 /// Let already-spawned scan tasks run to completion after the stream has been dropped.
 pub fn drain_runtime(runtime: &SingleThreadRuntime) {
     for _ in 0..4 {
-        let mut yielded = false;
-        runtime.block_on(futures::future::poll_fn(move |cx| {
-            if yielded {
-                Poll::Ready(())
-            } else {
-                yielded = true;
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }));
+        runtime.block_on(yield_once());
     }
 }
