@@ -96,6 +96,32 @@ impl LayoutReader for FileStatsLayoutReader {
         expr: &BoundExpression,
         mask: Mask,
     ) -> VortexResult<MaskFuture> {
+        // EXPERIMENT: a static predicate's proof never changes, so answer it without a per-split future.
+        let key = ExactBoundExpr(expr.clone());
+        let static_proof = match self.prune_cache.get(&key) {
+            Some(entry) if entry.updates.is_none() => entry.latest.map(|(_, p)| p),
+            _ => None,
+        };
+        let static_proof = match static_proof {
+            Some(p) => Some(p),
+            None if DynamicExprUpdates::new(expr).is_none() => {
+                let mut entry = self
+                    .prune_cache
+                    .entry(key)
+                    .or_insert_with(|| CachedProof::new(expr));
+                Some(entry.evaluate(|| {
+                    is_falsified_by_file_stats(expr, self.child.row_count(), &self.file_stats, &self.session)
+                })?)
+            }
+            None => None,
+        };
+        if let Some(pruned) = static_proof {
+            return if pruned {
+                Ok(MaskFuture::ready(Mask::new_false(mask.len())))
+            } else {
+                self.child.pruning_evaluation(row_range, expr, mask)
+            };
+        }
         let child = Arc::clone(&self.child);
         let file_stats = self.file_stats.clone();
         let session = self.session.clone();
