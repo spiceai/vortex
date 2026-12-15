@@ -294,7 +294,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             }
             limit => {
                 // Split tasks are built lazily, one at a time as the buffer below admits them,
-                // and each in a CPU task rather than on the caller's poll. Constructing a task
+                // and each in its own task rather than on the caller's poll. Constructing a task
                 // registers its reads with the I/O system, so building every task up front
                 // would register every split's reads before the first is polled, and the
                 // configured concurrency would bound execution but not the reads in flight.
@@ -329,15 +329,15 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 let tasks = stream::iter(work).map(move |work| {
                     let ctx = Arc::clone(&ctx);
                     let map_fn = Arc::clone(&map_fn);
-                    handle.spawn_nested(move |handle| async move {
-                        let task = handle
-                            .spawn_cpu(move || match work {
-                                SplitWork::Exec(row_mask) => split_exec(&ctx, row_mask),
-                                SplitWork::Projection(row_range, mask) => {
-                                    split_projection(&ctx, &row_range, mask)
-                                }
-                            })
-                            .await?;
+                    // Build the split inside its admitted task so its reads register only once
+                    // admitted; a separate `spawn_cpu` is a second task on the same Tokio pool.
+                    handle.spawn(async move {
+                        let task = match work {
+                            SplitWork::Exec(row_mask) => split_exec(&ctx, row_mask),
+                            SplitWork::Projection(row_range, mask) => {
+                                split_projection(&ctx, &row_range, mask)
+                            }
+                        }?;
                         map_split(task, &map_fn).await
                     })
                 });
@@ -449,16 +449,21 @@ fn intersect_ranges(left: Option<&Range<u64>>, right: Option<Range<u64>>) -> Opt
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::task::Poll;
 
     use futures::FutureExt;
     use futures::StreamExt;
+    use futures::future::BoxFuture;
     use futures::stream;
     use rstest::rstest;
     use vortex_array::IntoArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
+    use vortex_io::runtime::AbortHandleRef;
+    use vortex_io::runtime::Executor;
 
     use super::limit_rows;
     use super::stop_on_error;
@@ -579,6 +584,101 @@ mod tests {
             values.sort_unstable();
         }
         assert_bounded_scan(&values, ROW_COUNT, &probe, concurrency);
+
+        Ok(())
+    }
+
+    /// Counts the tasks a scan spawns, by kind, and runs them on a Tokio runtime.
+    struct CountingExecutor {
+        inner: tokio::runtime::Handle,
+        spawned: AtomicUsize,
+        cpu: AtomicUsize,
+        io: AtomicUsize,
+    }
+
+    impl Executor for CountingExecutor {
+        fn spawn(&self, fut: BoxFuture<'static, ()>) -> AbortHandleRef {
+            self.spawned.fetch_add(1, Ordering::SeqCst);
+            Executor::spawn(&self.inner, fut)
+        }
+
+        fn spawn_io(&self, fut: BoxFuture<'static, ()>) -> AbortHandleRef {
+            self.io.fetch_add(1, Ordering::SeqCst);
+            Executor::spawn_io(&self.inner, fut)
+        }
+
+        fn spawn_cpu(&self, task: Box<dyn FnOnce() + Send + 'static>) -> AbortHandleRef {
+            self.cpu.fetch_add(1, Ordering::SeqCst);
+            Executor::spawn_cpu(&self.inner, task)
+        }
+
+        fn spawn_blocking_io(&self, task: Box<dyn FnOnce() + Send + 'static>) -> AbortHandleRef {
+            self.io.fetch_add(1, Ordering::SeqCst);
+            Executor::spawn_blocking_io(&self.inner, task)
+        }
+    }
+
+    /// Every scan except a filtered limit starts exactly one task per admitted split, which
+    /// builds the split and runs it. A second task per split (such as a `spawn_cpu` to build
+    /// it) is pure overhead on Tokio, where a CPU task is a plain spawn on the same pool.
+    #[rstest]
+    #[case::filtered(true, None, &[1, 3, 5, 7], 8)]
+    #[case::unfiltered(false, None, &[0, 1, 2, 3, 4, 5, 6, 7], 8)]
+    #[case::unfiltered_limit(false, Some(5), &[0, 1, 2, 3, 4], 5)]
+    #[tokio::test]
+    async fn scan_starts_one_task_per_split(
+        #[case] filtered: bool,
+        #[case] limit: Option<u64>,
+        #[case] expected: &[i32],
+        #[case] split_tasks: usize,
+    ) -> VortexResult<()> {
+        use vortex_array::expr::root;
+        use vortex_io::runtime::Handle;
+
+        use crate::LayoutReader;
+        use crate::scan::scan_builder::ScanBuilder;
+        use crate::scan::test::TestLayoutReader;
+        use crate::scan::test::collect_scan_values;
+        use crate::scan::test::keep_odd;
+        use crate::scan::test::session_with_handle;
+
+        let executor = Arc::new(CountingExecutor {
+            inner: tokio::runtime::Handle::current(),
+            spawned: AtomicUsize::new(0),
+            cpu: AtomicUsize::new(0),
+            io: AtomicUsize::new(0),
+        });
+        let dyn_executor: Arc<dyn Executor> = Arc::clone(&executor) as Arc<dyn Executor>;
+        let session = session_with_handle(Handle::new(Arc::downgrade(&dyn_executor)));
+        let reader = Arc::new(
+            TestLayoutReader::new(8)
+                .with_split_size(1)
+                .with_keep_row(keep_odd),
+        );
+        let mut builder = ScanBuilder::new(session, Arc::clone(&reader) as _);
+        if filtered {
+            builder = builder.with_filter(root().bind(reader.dtype())?);
+        }
+        if let Some(limit) = limit {
+            builder = builder.with_limit(limit);
+        }
+        let scan = builder.prepare()?;
+
+        let chunks = scan.execute_stream(None)?.collect::<Vec<_>>().await;
+        let values = collect_scan_values(chunks)?;
+
+        assert_eq!(values.as_slice(), expected);
+        assert_eq!(
+            executor.cpu.load(Ordering::SeqCst),
+            0,
+            "split construction must not start a second, CPU task per split"
+        );
+        assert_eq!(executor.io.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            executor.spawned.load(Ordering::SeqCst),
+            split_tasks,
+            "expected exactly one task per admitted split"
+        );
 
         Ok(())
     }

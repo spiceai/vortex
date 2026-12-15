@@ -379,7 +379,7 @@ jobs:
       ${{ github.repository == 'vortex-data/vortex'
           && format('runs-on={0}/region=us-east-1/runner=amd64-medium/image=ubuntu26-full-x64-pre-v2/tag=rust-miri', github.run_id)
           || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    timeout-minutes: ${{ github.repository == 'vortex-data/vortex' && 30 || 60 }}
     env:
       MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-symbolic-alignment-check -Zmiri-disable-isolation -Zmiri-env-forward=RUST_BACKTRACE
       RUSTFLAGS: "-A warnings"
@@ -397,4 +397,4 @@ jobs:
       - name: Install nightly with miri
         run: rustup toolchain install $NIGHTLY_TOOLCHAIN --component rust-src,rustfmt,clippy,miri
       - name: Run Miri
-        run: cargo +$NIGHTLY_TOOLCHAIN miri nextest run --no-fail-fast -p vortex-buffer -p vortex-ffi
+        run: cargo +$NIGHTLY_TOOLCHAIN miri nextest run --profile miri --no-fail-fast -p vortex-buffer -p vortex-ffi

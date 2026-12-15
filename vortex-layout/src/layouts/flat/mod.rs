@@ -27,7 +27,7 @@ use crate::LayoutReaderContext;
 use crate::LayoutReaderRef;
 use crate::VTable;
 use crate::children::OwnedLayoutChildren;
-use crate::layouts::flat::reader::FlatReader;
+pub(crate) use crate::layouts::flat::reader::FlatReader;
 use crate::plan::physical::FilterPlan;
 use crate::plan::physical::PlanRef;
 use crate::plan::physical::SegmentScanPlan;

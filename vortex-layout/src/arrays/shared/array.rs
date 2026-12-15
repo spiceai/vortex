@@ -46,11 +46,15 @@ impl Display for SharedData {
 
 #[expect(async_fn_in_trait)]
 pub trait SharedArrayExt: TypedArrayRef<Shared> + SharedArraySlotsExt {
-    fn current_array_ref(&self) -> &ArrayRef {
+    fn cached_array(&self) -> Option<&ArrayRef> {
         match self.cached.get() {
-            Some(Ok(arr)) => arr,
-            _ => self.source(),
+            Some(Ok(arr)) => Some(arr),
+            _ => None,
         }
+    }
+
+    fn current_array_ref(&self) -> &ArrayRef {
+        self.cached_array().unwrap_or_else(|| self.source())
     }
 
     fn get_or_compute(

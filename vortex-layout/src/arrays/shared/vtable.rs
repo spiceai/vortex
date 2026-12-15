@@ -14,13 +14,21 @@ use vortex_array::Canonical;
 use vortex_array::EqMode;
 use vortex_array::ExecutionCtx;
 use vortex_array::ExecutionResult;
+use vortex_array::IntoArray;
 use vortex_array::OperationsVTable;
 use vortex_array::ProbeState;
 use vortex_array::RepeatedArrayProbe;
 use vortex_array::VTable;
 use vortex_array::ValidityVTable;
+use vortex_array::arrays::Chunked;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::DictArray;
+use vortex_array::arrays::dict::DictArrayExt;
+use vortex_array::arrays::dict::DictArraySlotsExt;
+use vortex_array::arrays::dict::DictSlots;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
+use vortex_array::kernel::ExecuteParentKernel;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_array::with_empty_buffers;
@@ -31,6 +39,7 @@ use vortex_session::VortexSession;
 use vortex_session::registry::CachedId;
 
 use crate::arrays::shared::SharedArrayExt;
+use crate::arrays::shared::SharedArraySlotsExt;
 use crate::arrays::shared::SharedData;
 use crate::arrays::shared::SharedSlots;
 
@@ -124,6 +133,56 @@ impl VTable for Shared {
         array
             .get_or_compute(|source| source.clone().execute::<Canonical>(ctx))
             .map(ExecutionResult::done)
+    }
+}
+
+/// Forwards sparse `Dict` execution over a [`Shared`] values array to the source encoding's take
+/// kernel without populating `Shared`'s canonical cache. If `Shared` is already materialized,
+/// unwraps straight to the cached canonical array; if the source encoding has no take kernel or
+/// declines, returns `Ok(None)` so `Dict::execute` canonicalizes and caches through `Shared` once.
+#[derive(Debug)]
+pub(crate) struct SharedDictTakeKernel;
+
+impl ExecuteParentKernel<Shared> for SharedDictTakeKernel {
+    type Parent = Dict;
+
+    fn execute_parent(
+        &self,
+        array: ArrayView<'_, Shared>,
+        parent: ArrayView<'_, Dict>,
+        child_idx: usize,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<ArrayRef>> {
+        if child_idx != DictSlots::VALUES {
+            return Ok(None);
+        }
+        if let Some(cached) = array.cached_array() {
+            // SAFETY: `parent` is valid and `cached` is the canonicalized form of `array.source()`,
+            // preserving dtype, length, and value indices for `parent.codes()`.
+            let unwrapped = unsafe {
+                DictArray::new_unchecked(parent.codes().clone(), cached.clone())
+                    .set_all_values_referenced(parent.has_all_values_referenced())
+            }
+            .into_array();
+            return Ok(Some(unwrapped));
+        }
+        if parent.len().saturating_mul(4) >= array.len()
+            || !matches!(array.dtype(), DType::Utf8(_) | DType::Binary(_))
+        {
+            return Ok(None);
+        }
+        let source = array.source();
+        if source.is::<Chunked>() || source.is::<Dict>() {
+            return Ok(None);
+        }
+        // SAFETY: `parent` is valid and `source` preserves the dtype, length, and value indices
+        // of `array`. Fewer codes than values cannot reference every dictionary entry.
+        let unwrapped = unsafe {
+            DictArray::new_unchecked(parent.codes().clone(), source.clone())
+                .set_all_values_referenced(false)
+        }
+        .into_array();
+        ctx.execute_parent(&unwrapped, source, DictSlots::VALUES)
     }
 }
 

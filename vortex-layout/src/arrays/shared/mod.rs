@@ -11,6 +11,7 @@ pub use array::SharedSlots;
 pub use array::SharedSlotsView;
 pub use vtable::Shared;
 pub use vtable::SharedArray;
+pub(crate) use vtable::SharedDictTakeKernel;
 
 #[cfg(test)]
 mod tests;

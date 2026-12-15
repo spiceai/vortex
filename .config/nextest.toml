@@ -22,3 +22,13 @@ test-group = 'duckdb-extension-install'
 filter = 'test(compress_large_int | fsst_compress_offsets_overflow_i32)'
 priority = 100
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+# Used only by the miri job. Under Miri, exhaustive bit-range tests exceed the
+# default 150s timeout cap on 4-core runners; raising the cap here keeps the
+# tighter hang timeout for all other runs.
+[profile.miri]
+
+[[profile.miri.overrides]]
+filter = 'test(fill_bits_matches_bitwise_fill)'
+priority = 100
+slow-timeout = { period = "60s", terminate-after = 10 }
