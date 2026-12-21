@@ -155,7 +155,7 @@ impl NodePlan {
 
         if is_replan {
             self.revision = incoming.revision.max(self.revision.saturating_add(1));
-            self.selected = Some(selected.clone());
+            self.selected = Some(selected);
             self.replays = 0;
         } else if selected.reset_baseline {
             if let Some(current) = &mut self.selected {

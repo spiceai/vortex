@@ -42,7 +42,10 @@ use super::plan::Decision;
 use super::plan::PlanState;
 use super::reuse::NodeDecision;
 use super::reuse::NodeRecorder;
+use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
+use crate::scheme::DeferredEstimate;
+use crate::scheme::EstimateVerdict;
 use crate::scheme::Scheme;
 use crate::scheme::SchemeExt;
 use crate::scheme::SchemeId;
@@ -519,10 +522,33 @@ impl CascadingCompressor {
     }
 }
 
-/// The bytes `array`'s rows use once canonical, read from the exact statistic the writer caches
-/// on each chunk and computed otherwise. A dtype that cannot be measured, such as variant, is
-/// sized by the bytes it holds.
 impl CascadingCompressor {
+    /// Whether `scheme` may be replayed on `data`: its estimate does not skip it. A scheme can
+    /// match a dtype and still refuse data its estimate rules out (a float scheme that has no
+    /// `f16` encoder, a dictionary over mostly distinct values), and its `compress` assumes the
+    /// estimate was asked first. A sampled estimate counts as eligible without sampling, as in
+    /// upstream's replay; a callback estimate runs, with no threshold.
+    fn replay_is_eligible(
+        &self,
+        scheme: &'static dyn Scheme,
+        data: &ArrayAndStats,
+        compress_ctx: &CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<bool> {
+        let ctx = compress_ctx.clone().with_node(None);
+        Ok(
+            match scheme.expected_compression_ratio(data, ctx.clone(), exec_ctx) {
+                CompressionEstimate::Verdict(EstimateVerdict::Skip) => false,
+                CompressionEstimate::Verdict(_)
+                | CompressionEstimate::Deferred(DeferredEstimate::Sample) => true,
+                CompressionEstimate::Deferred(DeferredEstimate::Callback(callback)) => !matches!(
+                    callback(self, data, None, ctx, exec_ctx)?,
+                    EstimateVerdict::Skip
+                ),
+            },
+        )
+    }
+
     /// Chooses and applies a scheme at a node of a stateful compressor's decision tree.
     ///
     /// The scheme that last won at the node is replayed first. The replay is kept while its
@@ -543,6 +569,7 @@ impl CascadingCompressor {
 
         if let Some(winner_id) = history.last_winner()
             && let Some(&winner) = eligible_schemes.iter().find(|s| s.id() == winner_id)
+            && self.replay_is_eligible(winner, &data, &compress_ctx, exec_ctx)?
         {
             let attempt = node.for_attempt();
             let replay = winner.compress(
@@ -726,6 +753,9 @@ fn compression_ratio(before_nbytes: u64, after_nbytes: u64) -> f64 {
     }
 }
 
+/// The bytes `array`'s rows use once canonical, read from the exact statistic the writer caches
+/// on each chunk and computed otherwise. A dtype that cannot be measured, such as variant, is
+/// sized by the bytes it holds.
 pub(super) fn exact_uncompressed_size(
     array: &ArrayRef,
     exec_ctx: &mut ExecutionCtx,

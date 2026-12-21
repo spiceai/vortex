@@ -24,6 +24,7 @@ use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_compressor::scheme::CompressionEstimate;
 use vortex_compressor::scheme::EstimateVerdict;
+use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 
 use crate::ArrayAndStats;
@@ -35,6 +36,7 @@ use crate::PlanReuseOptions;
 use crate::SESSION;
 use crate::Scheme;
 use crate::StatefulCompressor;
+use crate::schemes::integer::BitPackingScheme;
 
 thread_local! {
     /// How many times [`SearchCounter`] was estimated on this thread: once per search of an
@@ -173,7 +175,6 @@ fn disabling_plan_reuse_makes_no_stateful_compressor() {
     assert!(
         compressor
             .0
-            .clone()
             .with_plan_reuse(Some(PlanReuseOptions::default()))
             .stateful()
             .is_some()
@@ -346,7 +347,10 @@ fn stateful_nested_and_temporal_chunks_roundtrip() -> VortexResult<()> {
         let compressed = structs.compress(&s, &mut ctx)?;
         assert_arrays_eq!(compressed, s, &mut ctx);
 
-        let offsets = PrimitiveArray::from_iter((0..=rows as i32).map(|r| r * 2)).into_array();
+        let offsets = PrimitiveArray::from_iter(
+            (0..=rows).map(|r| i32::try_from(r * 2).vortex_expect("offset fits in i32")),
+        )
+        .into_array();
         let elements = ints(rows * 2, range, i + 100);
         let list =
             ListArray::try_new(elements, offsets, Validity::NonNullable, &mut ctx)?.into_array();
@@ -368,6 +372,78 @@ fn stateful_nested_and_temporal_chunks_roundtrip() -> VortexResult<()> {
         .into_array();
         let compressed = nullable_ints.compress(&nullable, &mut ctx)?;
         assert_arrays_eq!(compressed, nullable, &mut ctx);
+    }
+    Ok(())
+}
+
+/// Bit-packs integers under 1,000 and refuses larger ones in its estimate only: its `compress`
+/// assumes the estimate was asked, as ALP-RD's does for `f16`.
+#[derive(Debug)]
+struct SmallIntsOnly;
+
+fn all_small(data: &ArrayAndStats, exec_ctx: &mut ExecutionCtx) -> bool {
+    data.array()
+        .clone()
+        .execute::<PrimitiveArray>(exec_ctx)
+        .is_ok_and(|primitive| primitive.as_slice::<u64>().iter().all(|&v| v < 1000))
+}
+
+impl Scheme for SmallIntsOnly {
+    fn scheme_name(&self) -> &'static str {
+        "test.small_ints_only"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches!(canonical, Canonical::Primitive(primitive) if primitive.ptype() == vortex_array::dtype::PType::U64)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        BitPackingScheme::v1().produced_encodings()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        CompressionEstimate::Verdict(if all_small(data, exec_ctx) {
+            EstimateVerdict::AlwaysUse
+        } else {
+            EstimateVerdict::Skip
+        })
+    }
+
+    fn compress(
+        &self,
+        compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        assert!(
+            all_small(data, exec_ctx),
+            "compressed with on data its estimate skips"
+        );
+        BitPackingScheme::v1().compress(compressor, data, compress_ctx, exec_ctx)
+    }
+}
+
+#[test]
+fn a_chunk_the_winner_estimates_as_skip_is_not_replayed_with_it() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .with_new_scheme(&SmallIntsOnly)
+        .build();
+    let mut column = stateful(&compressor);
+    for chunk in [
+        ints(4096, 1000, 1),
+        ints(4096, 1 << 40, 2),
+        ints(4096, 1000, 3),
+    ] {
+        let compressed = column.compress(&chunk, &mut ctx)?;
+        assert_arrays_eq!(compressed, chunk, &mut ctx);
     }
     Ok(())
 }
