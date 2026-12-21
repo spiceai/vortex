@@ -370,3 +370,96 @@ async fn split_blocks_of_incompressible_binary_store_only_their_rows()
     }
     Ok(())
 }
+
+/// A multi-chunk table whose columns change shape between row blocks: nullable integers that
+/// widen, strings with nulls, empty strings, mixed case and JSON, and a wide string column.
+fn shifting_table(rows: usize) -> vortex_array::ArrayRef {
+    let ids = PrimitiveArray::from_option_iter((0..rows as i64).map(|i| {
+        (i % 13 != 0).then_some(if (i / 8192) % 3 == 2 {
+            i << 30
+        } else {
+            i % 1000
+        })
+    }))
+    .into_array();
+    let names = vortex_array::arrays::VarBinViewArray::from_iter_nullable_str((0..rows).map(|i| {
+        match (i / 8192) % 4 {
+            0 => (i % 5 != 0).then(|| format!("Service-{}", i % 7)),
+            1 => None,
+            2 => Some(if i % 2 == 0 {
+                String::new()
+            } else {
+                "MiXeD".to_string()
+            }),
+            _ => Some(format!(
+                "{{\"Key\":\"v{}\",\"n\":{}}}",
+                i % 11,
+                i * 7919 % 100_003
+            )),
+        }
+    }))
+    .into_array();
+    let wide = vortex_array::arrays::VarBinViewArray::from_iter_nullable_str(
+        (0..rows)
+            .map(|i| (i % 97 != 0).then(|| format!("{i:08}-{}", "payload ".repeat(30 + i % 13)))),
+    )
+    .into_array();
+    StructArray::new(
+        FieldNames::from(["id", "Name", "wide"]),
+        vec![ids, names, wide],
+        rows,
+        Validity::NonNullable,
+    )
+    .into_array()
+}
+
+async fn write_bytes(
+    data: &vortex_array::ArrayRef,
+    builder: vortex_file::WriteStrategyBuilder,
+) -> vortex_error::VortexResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    SESSION
+        .write_options()
+        .with_strategy(builder.build())
+        .write(&mut bytes, data.to_array_stream())
+        .await?;
+    Ok(bytes)
+}
+
+/// With plan reuse (the default), a file reads back exactly as written and is byte-identical
+/// from one write to the next, though its columns compress chunks concurrently.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_reuse_writes_are_lossless_and_deterministic() -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let data = shifting_table(100_000);
+    let builder = || {
+        vortex_file::WriteStrategyBuilder::from_session(&SESSION)
+            .with_data_block_max_bytes(Some(256 * 1024))
+    };
+    let first = write_bytes(&data, builder()).await?;
+    for _ in 0..3 {
+        assert!(
+            write_bytes(&data, builder()).await? == first,
+            "a rewrite changed the bytes"
+        );
+    }
+    let read = SESSION
+        .open_options()
+        .open_buffer(ByteBuffer::from(first))?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(read, data, &mut ctx);
+
+    let without = write_bytes(&data, builder().with_plan_reuse(None)).await?;
+    let read = SESSION
+        .open_options()
+        .open_buffer(ByteBuffer::from(without))?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(read, data, &mut ctx);
+    Ok(())
+}
