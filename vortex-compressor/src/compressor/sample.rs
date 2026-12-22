@@ -144,6 +144,9 @@ fn partition_indices(length: usize, num_partitions: u32) -> Vec<(usize, usize)> 
 /// Creates a new [`ArrayAndStats`] for the sample so that stats are generated from the sample, not
 /// the full array.
 ///
+/// Also returns the compressed sample. When `compress_ctx` is itself compressing a sample, `array`
+/// is not sampled again, so this is `array` compressed with `scheme`.
+///
 /// # Errors
 ///
 /// Returns an error if sample compression fails.
@@ -153,7 +156,7 @@ pub(super) fn estimate_compression_ratio_with_sampling<S: Scheme + ?Sized>(
     array: &ArrayRef,
     compress_ctx: CompressorContext,
     exec_ctx: &mut ExecutionCtx,
-) -> VortexResult<EstimateScore> {
+) -> VortexResult<(EstimateScore, ArrayRef)> {
     let sample_array = if compress_ctx.is_sample() {
         array.clone()
     } else {
@@ -185,7 +188,7 @@ pub(super) fn estimate_compression_ratio_with_sampling<S: Scheme + ?Sized>(
         trace::zero_byte_sample_result(scheme.id(), before);
     }
 
-    Ok(score)
+    Ok((score, compressed))
 }
 
 #[cfg(test)]

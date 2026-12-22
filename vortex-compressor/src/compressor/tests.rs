@@ -48,6 +48,7 @@ use vortex_session::VortexSession;
 use super::CascadingCompressor;
 use super::ROOT_SCHEME_ID;
 use super::sample::estimate_compression_ratio_with_sampling;
+use super::select::Winner;
 use super::select::WinnerEstimate;
 use super::structural;
 use crate::builtins::FloatDictScheme;
@@ -397,7 +398,7 @@ fn immediate_always_use_wins_immediately() -> VortexResult<()> {
 
     assert!(matches!(
         winner,
-        Some((scheme, WinnerEstimate::AlwaysUse))
+        Some(Winner { scheme, estimate: WinnerEstimate::AlwaysUse, .. })
             if scheme.id() == ImmediateAlwaysUseScheme.id()
     ));
     Ok(())
@@ -415,7 +416,7 @@ fn callback_skip_is_ignored() -> VortexResult<()> {
 
     assert!(matches!(
         winner,
-        Some((scheme, WinnerEstimate::Score(EstimateScore::FiniteCompression(2.0))))
+        Some(Winner { scheme, estimate: WinnerEstimate::Score(EstimateScore::FiniteCompression(2.0)), .. })
             if scheme.id() == DirectRatioScheme.id()
     ));
     Ok(())
@@ -433,7 +434,7 @@ fn callback_ratio_competes_numerically() -> VortexResult<()> {
 
     assert!(matches!(
         winner,
-        Some((scheme, WinnerEstimate::Score(EstimateScore::FiniteCompression(3.0))))
+        Some(Winner { scheme, estimate: WinnerEstimate::Score(EstimateScore::FiniteCompression(3.0)), .. })
             if scheme.id() == CallbackRatioScheme.id()
     ));
     Ok(())
@@ -451,7 +452,7 @@ fn zero_byte_sample_loses_to_finite_ratio() -> VortexResult<()> {
 
     assert!(matches!(
         winner,
-        Some((scheme, WinnerEstimate::Score(EstimateScore::FiniteCompression(100.0))))
+        Some(Winner { scheme, estimate: WinnerEstimate::Score(EstimateScore::FiniteCompression(100.0)), .. })
             if scheme.id() == HugeRatioScheme.id()
     ));
     Ok(())
@@ -469,7 +470,7 @@ fn finite_ratio_displaces_zero_byte_sample() -> VortexResult<()> {
 
     assert!(matches!(
         winner,
-        Some((scheme, WinnerEstimate::Score(EstimateScore::FiniteCompression(100.0))))
+        Some(Winner { scheme, estimate: WinnerEstimate::Score(EstimateScore::FiniteCompression(100.0)), .. })
             if scheme.id() == HugeRatioScheme.id()
     ));
     Ok(())
@@ -589,7 +590,7 @@ fn callback_always_use_overrides_pass_one_best() -> VortexResult<()> {
 
     assert!(matches!(
         winner,
-        Some((scheme, WinnerEstimate::AlwaysUse))
+        Some(Winner { scheme, estimate: WinnerEstimate::AlwaysUse, .. })
             if scheme.id() == CallbackAlwaysUseScheme.id()
     ));
     Ok(())
@@ -691,7 +692,7 @@ fn ratio_tie_between_immediate_and_deferred_favors_immediate() -> VortexResult<(
 
     assert!(matches!(
         winner,
-        Some((scheme, WinnerEstimate::Score(EstimateScore::FiniteCompression(r))))
+        Some(Winner { scheme, estimate: WinnerEstimate::Score(EstimateScore::FiniteCompression(r)), .. })
             if scheme.id() == DirectRatioScheme.id() && r == 2.0
     ));
     Ok(())
@@ -740,7 +741,7 @@ fn sampling_uses_scheme_stats_options() -> VortexResult<()> {
     // Before the fix this panicked with:
     //   "this must be present since `DictScheme` declared that we need distinct values"
     let mut exec_ctx = SESSION.create_execution_ctx();
-    let score = estimate_compression_ratio_with_sampling(
+    let (score, _) = estimate_compression_ratio_with_sampling(
         &compressor,
         &FloatDictScheme,
         &array,
@@ -748,6 +749,149 @@ fn sampling_uses_scheme_stats_options() -> VortexResult<()> {
         &mut exec_ctx,
     )?;
     assert!(matches!(score, EstimateScore::FiniteCompression(ratio) if ratio.is_finite()));
+    Ok(())
+}
+
+/// Narrows `i32` values to `i8`, and records the length of every array it compresses.
+#[derive(Debug)]
+struct RecordingNarrowScheme;
+
+// `RECORDING_LOCK` serializes tests that share `COMPRESSED_LENS` so they do not race.
+static RECORDING_LOCK: Mutex<()> = Mutex::new(());
+static COMPRESSED_LENS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+impl Scheme for RecordingNarrowScheme {
+    fn scheme_name(&self) -> &'static str {
+        "test.recording_narrow"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches_integer_primitive(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        CompressionEstimate::Deferred(DeferredEstimate::Sample)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let len = data.array().len();
+        COMPRESSED_LENS.lock().push(len);
+        Ok(PrimitiveArray::new(Buffer::<i8>::zeroed(len), Validity::NonNullable).into_array())
+    }
+}
+
+/// A deferred estimate that beats [`RecordingNarrowScheme`]'s ratio of 4.
+#[derive(Debug)]
+struct HigherRatioScheme;
+
+impl Scheme for HigherRatioScheme {
+    fn scheme_name(&self) -> &'static str {
+        "test.higher_ratio"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches_integer_primitive(canonical)
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        CompressionEstimate::Deferred(DeferredEstimate::Callback(Box::new(
+            |_compressor, _data, _ctx, _exec_ctx, _best_so_far| Ok(EstimateVerdict::Ratio(5.0)),
+        )))
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        unreachable!("test helper should never be selected for compression")
+    }
+}
+
+fn recorded_compress(
+    schemes: Vec<&'static dyn Scheme>,
+    compress_ctx: CompressorContext,
+) -> VortexResult<(ArrayRef, Vec<usize>)> {
+    let _guard = RECORDING_LOCK.lock();
+    COMPRESSED_LENS.lock().clear();
+
+    let array = PrimitiveArray::from_iter(0i32..100);
+    let compressed = CascadingCompressor::new(schemes).compress_canonical(
+        Canonical::Primitive(array),
+        compress_ctx,
+        &mut SESSION.create_execution_ctx(),
+    )?;
+    Ok((compressed, COMPRESSED_LENS.lock().clone()))
+}
+
+#[test]
+fn compressing_a_sample_compresses_the_winner_once() -> VortexResult<()> {
+    let (compressed, lens) = recorded_compress(
+        vec![&RecordingNarrowScheme],
+        CompressorContext::new().with_sampling(),
+    )?;
+
+    assert_eq!(compressed.dtype().as_ptype(), PType::I8);
+    assert_eq!(lens, [100]);
+    Ok(())
+}
+
+#[test]
+fn compressing_a_whole_array_does_not_reuse_its_estimate() -> VortexResult<()> {
+    // The estimate of an array too short to sample also compresses all of it, but as a sample:
+    // schemes may choose differently there, so the array is compressed again.
+    let (compressed, lens) =
+        recorded_compress(vec![&RecordingNarrowScheme], CompressorContext::new())?;
+
+    assert_eq!(compressed.dtype().as_ptype(), PType::I8);
+    assert_eq!(lens, [100, 100]);
+    Ok(())
+}
+
+#[test]
+fn a_sampled_estimate_that_loses_is_not_the_result() -> VortexResult<()> {
+    let compressor = CascadingCompressor::new(vec![&RecordingNarrowScheme, &HigherRatioScheme]);
+    let schemes: [&'static dyn Scheme; 2] = [&RecordingNarrowScheme, &HigherRatioScheme];
+    let data = estimate_test_data();
+    let _guard = RECORDING_LOCK.lock();
+
+    let winner = compressor.choose_best_scheme(
+        &schemes,
+        &data,
+        CompressorContext::new().with_sampling(),
+        &mut SESSION.create_execution_ctx(),
+    )?;
+
+    assert!(matches!(
+        winner,
+        Some(Winner { scheme, compressed: None, .. }) if scheme.id() == HigherRatioScheme.id()
+    ));
     Ok(())
 }
 
