@@ -356,7 +356,9 @@ impl<A: 'static + Send> RepeatedScan<A> {
                         map_split(task, &map_fn).await
                     };
                     match &split_gate {
-                        Some(gate) => handle.spawn(GatedSplit::new(split, Arc::clone(gate))).boxed(),
+                        Some(gate) => handle
+                            .spawn(GatedSplit::new(split, Arc::clone(gate)))
+                            .boxed(),
                         None => handle
                             .spawn(split.map(|output| (output, None::<DecodePermit>)))
                             .boxed(),
@@ -611,6 +613,60 @@ mod tests {
             values.sort_unstable();
         }
         assert_bounded_scan(&values, ROW_COUNT, &probe, concurrency);
+
+        Ok(())
+    }
+
+    /// A split is built under its decode permit and gives the permit back only while it waits
+    /// on marked segment I/O. Splits that never wait therefore stay within the scan's
+    /// concurrency even with a wider I/O overlap, ordered or not, and every row is returned once.
+    /// The overlap itself is covered by `split_gate::tests`.
+    #[rstest]
+    #[case::unordered(false)]
+    #[case::ordered(true)]
+    fn split_io_overlap_without_io_waits_keeps_splits_within_the_concurrency(
+        #[case] ordered: bool,
+    ) -> VortexResult<()> {
+        use vortex_array::VortexSessionExecute;
+        use vortex_io::runtime::BlockingRuntime;
+        use vortex_io::runtime::single::SingleThreadRuntime;
+
+        use crate::scan::scan_builder::ScanBuilder;
+        use crate::scan::test::SCAN_SESSION;
+        use crate::scan::test::SplitProbe;
+        use crate::scan::test::TestLayoutReader;
+        use crate::scan::test::assert_bounded_scan;
+        use crate::scan::test::session_with_handle;
+
+        const ROW_COUNT: usize = 8;
+
+        let mut ctx = SCAN_SESSION.create_execution_ctx();
+        let probe = Arc::new(SplitProbe::default());
+        let reader = Arc::new(
+            TestLayoutReader::new(ROW_COUNT as u64)
+                .with_split_size(1)
+                .with_split_probe(Arc::clone(&probe)),
+        );
+
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+
+        let scan = ScanBuilder::new(session, reader)
+            .with_absolute_concurrency(2)
+            .with_split_io_overlap(6)
+            .with_ordered(ordered)
+            .prepare()?;
+
+        let mut values = Vec::new();
+        for chunk in runtime.block_on_stream(scan.execute_stream(None)?) {
+            let prim = chunk?.execute::<PrimitiveArray>(&mut ctx)?;
+            values.extend(prim.into_buffer::<i32>().iter().copied());
+        }
+
+        if !ordered {
+            values.sort_unstable();
+        }
+        assert_bounded_scan(&values, ROW_COUNT, &probe, 2);
 
         Ok(())
     }
