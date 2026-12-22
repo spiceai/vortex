@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::any::Any;
+use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use async_stream::try_stream;
 use async_trait::async_trait;
 use futures::Stream;
 use futures::StreamExt as _;
@@ -17,8 +21,13 @@ use vortex_array::arrays::ChunkedArray;
 use vortex_array::dtype::DType;
 use vortex_array::expr::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
+use vortex_btrblocks::CascadingCompressor;
+use vortex_btrblocks::CompressionUpdate;
+use vortex_btrblocks::CompressorSnapshot;
+use vortex_btrblocks::StatefulCompressor;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
 use vortex_utils::parallelism::get_available_parallelism;
@@ -33,11 +42,68 @@ use crate::sequence::SequencePointer;
 use crate::sequence::SequentialStreamAdapter;
 use crate::sequence::SequentialStreamExt;
 
+/// Opaque per-chunk state update produced by a [`CompressorSnapshotPlugin`] and committed via
+/// [`StatefulCompressorPlugin::commit`].
+pub struct CompressorUpdate(Box<dyn Any + Send>);
+
+impl fmt::Debug for CompressorUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompressorUpdate").finish_non_exhaustive()
+    }
+}
+
+impl CompressorUpdate {
+    /// Wraps a plugin-specific state update.
+    pub fn new<T: Send + 'static>(update: T) -> Self {
+        Self(Box::new(update))
+    }
+
+    /// Downcasts a plugin-specific state update, returning an error on type mismatch.
+    pub fn downcast<T: Send + 'static>(self) -> VortexResult<T> {
+        self.0
+            .downcast::<T>()
+            .map(|update| *update)
+            .map_err(|_| vortex_err!("compressor update type mismatch"))
+    }
+}
+
+/// Immutable snapshot of a [`StatefulCompressorPlugin`] for compressing chunks concurrently.
+pub trait CompressorSnapshotPlugin: Send + Sync + 'static {
+    /// Recommended maximum number of chunks to compress against this snapshot before committing.
+    fn max_chunks(&self) -> NonZeroUsize;
+
+    /// Compresses the chunk at zero-based `offset` within this snapshot window.
+    fn compress(
+        &self,
+        offset: usize,
+        chunk: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(ArrayRef, CompressorUpdate)>;
+}
+
+/// A stateful per-column compressor supporting deterministic concurrent snapshots.
+pub trait StatefulCompressorPlugin: Send + 'static {
+    /// Freezes an immutable snapshot for compressing chunks concurrently.
+    fn snapshot(&self) -> Arc<dyn CompressorSnapshotPlugin>;
+
+    /// Commits updates produced by the latest [`Self::snapshot`] in contiguous offset order.
+    fn commit(&mut self, updates: Vec<CompressorUpdate>) -> VortexResult<()>;
+}
+
 /// A boxed compressor function from arrays into compressed arrays.
 ///
-/// API consumers are free to implement this trait to provide new plugin compressors.
+/// Stateless plugins only implement [`Self::compress_chunk`]. Plugins that reuse compression
+/// decisions across the chunks of a column can also implement [`Self::stateful`].
 pub trait CompressorPlugin: Send + Sync + 'static {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef>;
+
+    /// Creates a stateful compressor for a single column, if supported and enabled.
+    ///
+    /// Returning `None` compresses every chunk independently. A wrapper must forward this
+    /// method to the compressor it wraps: inheriting the default silently drops its reuse.
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        None
+    }
 
     /// Compresses consecutive chunks of one column, returning one compressed chunk per input.
     ///
@@ -70,6 +136,10 @@ impl CompressorPlugin for Arc<dyn CompressorPlugin> {
     ) -> VortexResult<Vec<ArrayRef>> {
         self.as_ref().compress_chunks(chunks, ctx)
     }
+
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        self.as_ref().stateful()
+    }
 }
 
 impl<F> CompressorPlugin for F
@@ -81,9 +151,56 @@ where
     }
 }
 
+impl CompressorSnapshotPlugin for CompressorSnapshot {
+    fn max_chunks(&self) -> NonZeroUsize {
+        self.max_chunks()
+    }
+
+    fn compress(
+        &self,
+        offset: usize,
+        chunk: &ArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<(ArrayRef, CompressorUpdate)> {
+        let (output, update) = self.compress(offset, chunk, ctx)?;
+        Ok((output, CompressorUpdate::new(update)))
+    }
+}
+
+impl StatefulCompressorPlugin for StatefulCompressor {
+    fn snapshot(&self) -> Arc<dyn CompressorSnapshotPlugin> {
+        Arc::new(self.snapshot())
+    }
+
+    fn commit(&mut self, updates: Vec<CompressorUpdate>) -> VortexResult<()> {
+        let updates = updates
+            .into_iter()
+            .map(CompressorUpdate::downcast::<CompressionUpdate>)
+            .collect::<VortexResult<Vec<_>>>()?;
+        self.commit(updates)
+    }
+}
+
+impl CompressorPlugin for CascadingCompressor {
+    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        self.compress(chunk, ctx)
+    }
+
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        self.stateful()
+            .map(|stateful| Box::new(stateful) as Box<dyn StatefulCompressorPlugin>)
+    }
+}
+
 impl CompressorPlugin for BtrBlocksCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         self.compress(chunk, ctx)
+    }
+
+    fn stateful(&self) -> Option<Box<dyn StatefulCompressorPlugin>> {
+        self.0
+            .stateful()
+            .map(|stateful| Box::new(stateful) as Box<dyn StatefulCompressorPlugin>)
     }
 
     /// Searches for encodings once for the whole group and applies them to every chunk.
@@ -124,6 +241,8 @@ pub struct CompressingStrategy {
     /// Consecutive chunks are compressed together until they hold this many rows; see
     /// [`Self::with_group_rows`].
     group_rows: usize,
+    /// Whether to compress through [`CompressorPlugin::stateful`]; see [`Self::with_stateful`].
+    stateful: bool,
 }
 
 impl CompressingStrategy {
@@ -135,7 +254,19 @@ impl CompressingStrategy {
             stats: Stat::all().collect(),
             concurrency: get_available_parallelism().unwrap_or(1),
             group_rows: 0,
+            stateful: true,
         }
+    }
+
+    /// Configures whether the strategy compresses each column through a stateful compressor
+    /// from [`CompressorPlugin::stateful`], when the compressor offers one.
+    ///
+    /// Defaults to `true`. A stateful compressor reuses the decisions of earlier chunks of the
+    /// column (and so does not group chunks; see [`Self::with_group_rows`]). Pass `false` to
+    /// compress every chunk independently.
+    pub fn with_stateful(mut self, stateful: bool) -> Self {
+        self.stateful = stateful;
+        self
     }
 
     /// Compress consecutive chunks together, through [`CompressorPlugin::compress_chunks`],
@@ -183,6 +314,67 @@ impl LayoutStrategy for CompressingStrategy {
         let compute_session = session.clone();
 
         let handle = session.handle();
+
+        if let Some(mut stateful) = self.stateful.then(|| self.compressor.stateful()).flatten() {
+            let concurrency = self.concurrency.max(1);
+            let compressed = try_stream! {
+                let mut stream = stream;
+                loop {
+                    let snapshot = stateful.snapshot();
+                    let limit = snapshot.max_chunks().get();
+                    let mut updates = Vec::with_capacity(limit);
+                    let mut jobs = stream
+                        .by_ref()
+                        .take(limit)
+                        .enumerate()
+                        .map(|(offset, chunk)| {
+                            let snapshot = Arc::clone(&snapshot);
+                            let stats = Arc::clone(&stats);
+                            let session = compute_session.clone();
+                            handle.spawn_cpu(move || {
+                                let (sequence_id, chunk) = chunk?;
+                                let mut ctx = session.create_execution_ctx();
+                                compute_chunk_stats(&chunk, &stats, &mut ctx)?;
+                                let (compressed, update) =
+                                    snapshot.compress(offset, &chunk, &mut ctx)?;
+                                Ok::<_, vortex_error::VortexError>((
+                                    sequence_id,
+                                    compressed,
+                                    update,
+                                ))
+                            })
+                        })
+                        .buffered(concurrency);
+                    while let Some(result) = jobs.next().await {
+                        let (sequence_id, compressed, update) = result?;
+                        updates.push(update);
+                        yield (sequence_id, compressed);
+                    }
+                    drop(jobs);
+                    let yielded = updates.len();
+                    if yielded == 0 {
+                        break;
+                    }
+                    // Chunks of this window compressed against one snapshot; their updates are
+                    // applied in chunk order so the output does not depend on scheduling.
+                    stateful.commit(updates)?;
+                    if yielded < limit {
+                        break;
+                    }
+                }
+            };
+            return self
+                .child
+                .write_stream(
+                    ctx,
+                    segment_sink,
+                    SequentialStreamAdapter::new(dtype, Box::pin(compressed)).sendable(),
+                    eof,
+                    &session,
+                )
+                .await;
+        }
+
         let group_rows = if matches!(dtype, DType::Utf8(_) | DType::Binary(_)) {
             self.group_rows
         } else {
@@ -197,13 +389,8 @@ impl LayoutStrategy for CompressingStrategy {
                     let group = group?;
                     let mut ctx = session.create_execution_ctx();
                     let (sequence_ids, chunks): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-                    // Compute the stats for each chunk prior to compression. The exact
-                    // uncompressed size is measured once here and cached for the compressor.
                     for chunk in &chunks {
-                        chunk.statistics().compute_all(&stats, &mut ctx)?;
-                        if UncompressedSizeInBytes::supports_dtype(chunk.dtype()) {
-                            uncompressed_size_in_bytes(chunk, &mut ctx)?;
-                        }
+                        compute_chunk_stats(chunk, &stats, &mut ctx)?;
                     }
                     let compressed = compressor.compress_chunks(&chunks, &mut ctx)?;
                     vortex_ensure!(
@@ -233,6 +420,20 @@ impl LayoutStrategy for CompressingStrategy {
             )
             .await
     }
+}
+
+/// Computes the statistics of `chunk` prior to compression. The exact uncompressed size is
+/// measured once here and cached for the compressor.
+fn compute_chunk_stats(
+    chunk: &ArrayRef,
+    stats: &[Stat],
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<()> {
+    chunk.statistics().compute_all(stats, ctx)?;
+    if UncompressedSizeInBytes::supports_dtype(chunk.dtype()) {
+        uncompressed_size_in_bytes(chunk, ctx)?;
+    }
+    Ok(())
 }
 
 /// Groups consecutive chunks of `stream` that each hold fewer than `rows` rows, until a group
@@ -473,6 +674,39 @@ mod tests {
         for (compressed, chunk) in grouped.iter().zip(&chunks) {
             assert_eq!(compressed.encoding_id(), expected);
             vortex_array::assert_arrays_eq!(compressed.clone(), chunk.clone(), &mut ctx);
+        }
+        Ok(())
+    }
+
+    /// The case `a_group_is_encoded_as_its_unsplit_data_would_be` guards, through a stateful
+    /// compressor instead of grouping: incompressible rows ahead of JSON documents. The JSON
+    /// chunks must not keep the encoding the first chunk chose when it fits them worse.
+    #[test]
+    fn a_stateful_column_does_not_keep_a_first_chunk_choice_that_fits_later_chunks_worse()
+    -> VortexResult<()> {
+        let mut ctx = crate::test::SESSION.create_execution_ctx();
+        let mut chunks = vec![hex_rows(1024, 7)];
+        chunks.extend((1..8).map(|i| documents(1024, i)));
+        let compressor =
+            vortex_btrblocks::BtrBlocksCompressorBuilder::from_session(&crate::test::SESSION)
+                .unrestricted()
+                .build();
+        let mut column = compressor
+            .0
+            .stateful()
+            .vortex_expect("plan reuse is on by default");
+        for chunk in &chunks {
+            let stateful = column.compress(chunk, &mut ctx)?;
+            vortex_array::assert_arrays_eq!(stateful.clone(), chunk.clone(), &mut ctx);
+            let fresh = compressor.compress(chunk, &mut ctx)?;
+            assert!(
+                stateful.nbytes() * 100 <= fresh.nbytes() * 105,
+                "stateful {} ({}) vs fresh {} ({})",
+                stateful.nbytes(),
+                stateful.encoding_id(),
+                fresh.nbytes(),
+                fresh.encoding_id(),
+            );
         }
         Ok(())
     }
