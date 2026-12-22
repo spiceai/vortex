@@ -300,8 +300,10 @@ impl<A: 'static + Send> ScanBuilder<A> {
     ///
     /// A split holds one of `concurrency` decode permits while it runs and gives it back while it
     /// waits for a segment from a source wrapped in
-    /// [`WaitMarkedSegmentSource`](crate::segments::WaitMarkedSegmentSource), so a scan over a
-    /// high-latency source can have many reads outstanding without decoding many splits at once.
+    /// [`WaitMarkedSegmentSource`](crate::segments::WaitMarkedSegmentSource), until one of its
+    /// reads has completed, so a scan over a high-latency source can have many reads outstanding
+    /// without decoding many splits at once. A split that has received data keeps its permit
+    /// through later waits, so the decoded state splits hold stays bounded by `concurrency`.
     /// A split's permit is held until its output leaves the stream, so the decoded batches a scan
     /// holds stay bounded by `concurrency`.
     ///

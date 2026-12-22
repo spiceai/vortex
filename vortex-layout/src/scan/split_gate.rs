@@ -10,16 +10,19 @@
 //!
 //! [`SplitGate`] separates the two. Every split takes a *decode permit* before it is polled and
 //! gives it back while it waits on segment I/O marked by
-//! [`WaitMarkedSegmentSource`](crate::segments::WaitMarkedSegmentSource). At most as many splits
-//! decode as there are permits, however many are in flight, and a finished split keeps its
-//! permit until its output leaves the scan stream, so the decoded batches a scan holds stay
-//! bounded by the permit count as well.
+//! [`WaitMarkedSegmentSource`](crate::segments::WaitMarkedSegmentSource), until the first marked
+//! read it makes completes. From then on the split may hold decoded state (a filter's pinned
+//! arrays, a dictionary) across its later reads, so it keeps its permit while it waits. At most
+//! as many splits decode, or hold decoded state, as there are permits, however many are in
+//! flight, and a finished split keeps its permit until its output leaves the scan stream, so the
+//! decoded batches a scan holds stay bounded by the permit count as well.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -29,10 +32,12 @@ use std::task::Waker;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 
-/// Counts the marked waits that are in progress within one split.
+/// Counts the marked waits that are in progress within one split, and records whether any
+/// marked read of the split has completed.
 #[derive(Debug, Default)]
 pub(crate) struct WaitScope {
     waits: AtomicUsize,
+    received: AtomicBool,
 }
 
 impl WaitScope {
@@ -44,8 +49,16 @@ impl WaitScope {
         self.waits.fetch_sub(1, Ordering::AcqRel);
     }
 
-    fn waiting(&self) -> bool {
-        self.waits.load(Ordering::Acquire) > 0
+    /// Records that a marked read of this split completed, so the split may now hold
+    /// decoded state.
+    pub(crate) fn received(&self) {
+        self.received.store(true, Ordering::Release);
+    }
+
+    /// Whether the split waits on marked I/O and holds no data it read, so its permit can go
+    /// to another split meanwhile.
+    fn may_lend_permit(&self) -> bool {
+        self.waits.load(Ordering::Acquire) > 0 && !self.received.load(Ordering::Acquire)
     }
 }
 
@@ -233,7 +246,7 @@ impl<F: Future> Future for GatedSplit<F> {
         match polled {
             Poll::Ready(output) => Poll::Ready((output, this.permit.take())),
             Poll::Pending => {
-                if this.scope.waiting() {
+                if this.scope.may_lend_permit() {
                     // Waiting on I/O uses no CPU: let another split decode meanwhile.
                     drop(this.permit.take());
                 }
@@ -253,6 +266,7 @@ mod tests {
 
     use futures::FutureExt;
     use futures::StreamExt;
+    use futures::channel::oneshot;
     use futures::future::BoxFuture;
     use futures::stream;
     use vortex_array::buffer::BufferHandle;
@@ -402,6 +416,33 @@ mod tests {
         drop(permit);
         let (value, _permit) = second.await;
         assert_eq!(value, 2);
+    }
+
+    /// Once a marked read of a split has completed, the split may hold decoded state, so it
+    /// keeps its permit while it waits on its next read.
+    #[tokio::test]
+    async fn a_split_that_received_data_keeps_its_permit_while_it_waits() {
+        let gate = SplitGate::new(1);
+        let (release_second_read, second_read) = oneshot::channel::<()>();
+        let mut first = Box::pin(GatedSplit::new(
+            async move {
+                mark_pending_wait(async { 1 }).await;
+                mark_pending_wait(second_read).await.ok();
+            },
+            Arc::clone(&gate),
+        ));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+
+        let mut second = Box::pin(GatedSplit::new(async { 2 }, Arc::clone(&gate)));
+        assert!(
+            futures::poll!(second.as_mut()).is_pending(),
+            "a split holding data it read must not lend its permit"
+        );
+
+        release_second_read.send(()).ok();
+        let ((), permit) = first.await;
+        drop(permit);
+        assert_eq!(second.await.0, 2);
     }
 
     #[tokio::test]

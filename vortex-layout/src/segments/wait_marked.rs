@@ -81,9 +81,15 @@ impl<F: Future> Future for WaitMarked<F> {
             (Poll::Ready(_), true) => {
                 if let Some(scope) = this.scope.take() {
                     scope.end();
+                    scope.received();
                 }
             }
-            _ => {}
+            (Poll::Ready(_), false) => {
+                if let Some(scope) = current_scope() {
+                    scope.received();
+                }
+            }
+            (Poll::Pending, true) => {}
         }
         polled
     }
