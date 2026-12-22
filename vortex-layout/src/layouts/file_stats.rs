@@ -27,7 +27,10 @@ use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::arrays::ConstantArray;
+use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
+use vortex_array::arrays::VarBin;
+use vortex_array::arrays::VarBinViewArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Field;
@@ -120,6 +123,7 @@ pub fn accumulate_stats_with_additional(
             let mut exec_ctx = exec_ctx.clone();
             handle.spawn_cpu(move || {
                 let (sequence_id, chunk) = item?;
+                let chunk = offsets_to_views(chunk, &mut exec_ctx)?;
                 let stats = accumulator.chunk_stats(&chunk, &mut exec_ctx)?;
                 Ok::<_, VortexError>((sequence_id, chunk, stats))
             })
@@ -139,6 +143,39 @@ pub fn accumulate_stats_with_additional(
     .sendable();
 
     Ok((accumulator, stream))
+}
+
+/// `chunk` with its [`VarBin`] columns, also those in nested structs, as [`VarBinView`]s.
+///
+/// Every statistic, and every strategy that writes a string column, reads views. Each would
+/// otherwise build a view per row from the column's offsets and drop them again.
+///
+/// [`VarBinView`]: vortex_array::arrays::VarBinView
+fn offsets_to_views(chunk: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+    if chunk.is::<VarBin>() {
+        return Ok(chunk.execute::<VarBinViewArray>(ctx)?.into_array());
+    }
+    let Some(struct_array) = chunk.as_opt::<Struct>() else {
+        return Ok(chunk);
+    };
+    let fields = struct_array
+        .iter_unmasked_fields()
+        .map(|field| offsets_to_views(field.clone(), ctx))
+        .collect::<VortexResult<Vec<_>>>()?;
+    if fields
+        .iter()
+        .zip_eq(struct_array.iter_unmasked_fields())
+        .all(|(converted, field)| ArrayRef::ptr_eq(converted, field))
+    {
+        return Ok(chunk);
+    }
+    Ok(StructArray::try_new_with_dtype(
+        fields,
+        struct_array.struct_fields().clone(),
+        struct_array.len(),
+        struct_array.struct_validity(),
+    )?
+    .into_array())
 }
 
 /// One aggregate function's value over a file statistics entry.
@@ -1003,6 +1040,9 @@ mod tests {
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::VarBinArray;
+    use vortex_array::arrays::VarBinView;
+    use vortex_array::assert_arrays_eq;
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::VarBinViewBuilder;
     use vortex_array::dtype::FieldNames;
@@ -1782,6 +1822,57 @@ mod tests {
             format!("{:?}", both.legacy_aggregate_stats()?)
         );
         assert!(legacy_only.aggregate_stats().is_err());
+        Ok(())
+    }
+
+    /// A chunk that holds `strings` as a column and within a nullable struct, beside integers.
+    fn strings_chunk(strings: &ArrayRef) -> VortexResult<ArrayRef> {
+        let validity = Validity::from_iter([true, false, true]);
+        let nested = StructArray::try_new(
+            FieldNames::from(["s"]),
+            [strings.clone()],
+            strings.len(),
+            validity,
+        )?;
+        Ok(StructArray::try_new(
+            FieldNames::from(["a", "s", "nested"]),
+            [
+                buffer![1i32, 2, 3].into_array(),
+                strings.clone(),
+                nested.into_array(),
+            ],
+            strings.len(),
+            Validity::NonNullable,
+        )?
+        .into_array())
+    }
+
+    #[test]
+    fn string_columns_leave_the_stats_as_views() -> VortexResult<()> {
+        let values = [Some("inlined"), None, Some("longer than an inlined view")];
+        let dtype = DType::Utf8(Nullability::Nullable);
+        let views = strings_chunk(&VarBinViewArray::from_iter(values, dtype.clone()).into_array())?;
+        let offsets = strings_chunk(&VarBinArray::from_iter(values, dtype).into_array())?;
+
+        let mut ctx = SESSION.create_execution_ctx();
+        let converted = offsets_to_views(offsets.clone(), &mut ctx)?;
+        assert_eq!(converted.dtype(), offsets.dtype());
+        assert_arrays_eq!(converted, offsets, &mut ctx);
+
+        let root = converted.as_::<Struct>();
+        let nested = root.unmasked_field(2).as_::<Struct>();
+        assert!(root.unmasked_field(1).is::<VarBinView>());
+        assert!(nested.unmasked_field(0).is::<VarBinView>());
+        assert!(ArrayRef::ptr_eq(
+            root.unmasked_field(0),
+            offsets.as_::<Struct>().unmasked_field(0)
+        ));
+
+        // A chunk without offsets passes through as it is.
+        assert!(ArrayRef::ptr_eq(
+            &offsets_to_views(views.clone(), &mut ctx)?,
+            &views
+        ));
         Ok(())
     }
 
