@@ -78,13 +78,12 @@ impl<F: Future> Future for WaitMarked<F> {
                     *this.scope = Some(scope);
                 }
             }
-            (Poll::Ready(_), true) => {
-                if let Some(scope) = this.scope.take() {
+            (Poll::Ready(_), had_scope) => {
+                if had_scope && let Some(scope) = this.scope.take() {
                     scope.end();
-                    scope.received();
                 }
-            }
-            (Poll::Ready(_), false) => {
+                // The data goes to the split polling now, which may not be the split that
+                // started the wait on a shared future.
                 if let Some(scope) = current_scope() {
                     scope.received();
                 }

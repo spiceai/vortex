@@ -445,6 +445,48 @@ mod tests {
         assert_eq!(second.await.0, 2);
     }
 
+    /// A read on a shared future that one split started and another split completes counts as
+    /// data received by the split that completed it, which then keeps its permit while the
+    /// shared future waits on its next read.
+    #[tokio::test]
+    async fn the_split_that_completes_a_shared_read_keeps_its_permit() {
+        let gate = SplitGate::new(1);
+        let (release_first_read, first_read) = oneshot::channel::<()>();
+        let (release_second_read, second_read) = oneshot::channel::<()>();
+        let shared = async move {
+            mark_pending_wait(first_read).await.ok();
+            mark_pending_wait(second_read).await.ok();
+        }
+        .boxed()
+        .shared();
+
+        let mut started = Box::pin(GatedSplit::new(
+            mark_pending_wait(shared.clone()),
+            Arc::clone(&gate),
+        ));
+        assert!(futures::poll!(started.as_mut()).is_pending());
+
+        release_first_read.send(()).ok();
+        let mut completing = Box::pin(GatedSplit::new(
+            mark_pending_wait(shared),
+            Arc::clone(&gate),
+        ));
+        assert!(futures::poll!(completing.as_mut()).is_pending());
+
+        let mut third = Box::pin(GatedSplit::new(async { 3 }, Arc::clone(&gate)));
+        assert!(
+            futures::poll!(third.as_mut()).is_pending(),
+            "the split that completed the shared read must keep its permit"
+        );
+
+        release_second_read.send(()).ok();
+        let ((), permit) = completing.await;
+        drop(permit);
+        let ((), permit) = started.await;
+        drop(permit);
+        assert_eq!(third.await.0, 3);
+    }
+
     #[tokio::test]
     async fn consumers_of_one_pending_array_each_release_their_permit() {
         let gate = SplitGate::new(1);
