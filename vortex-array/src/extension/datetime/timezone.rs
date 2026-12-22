@@ -180,8 +180,8 @@ mod tests {
     #[case("UTC", true)]
     #[case("Etc/UTC", true)]
     #[case("Etc/GMT", true)]
-    #[case("Zulu", true)]
-    #[case("Universal", true)]
+    #[case("Etc/Zulu", true)]
+    #[case("Etc/Universal", true)]
     // Non-zero offsets and zones that are not UTC do not.
     #[case("+09:00", false)]
     #[case("-05:30", false)]
