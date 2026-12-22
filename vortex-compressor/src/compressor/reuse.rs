@@ -139,6 +139,11 @@ impl NodePlan {
         self.replays
     }
 
+    /// Restarts the replay count at this node after a challenge that kept its decision.
+    pub(crate) fn restart_replays(&mut self) {
+        self.replays = 0;
+    }
+
     /// Merges a recorded subtree into this committed plan, in chunk order.
     pub(crate) fn merge(&mut self, incoming: Self, parent_replanned: bool) {
         let Some(selected) = incoming.selected else {

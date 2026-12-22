@@ -163,13 +163,24 @@ impl StatefulCompressor {
     fn apply(&mut self, updates: impl IntoIterator<Item = NodePlan>) {
         for recorded in updates {
             self.chunks_committed = self.chunks_committed.saturating_add(1);
-            if !matches!(recorded.root_decision(), Some(NodeDecision::Scheme(_))) {
-                continue;
-            }
-            if let Some(current) = &mut self.plan {
-                Arc::make_mut(current).merge(recorded, false);
-            } else {
-                self.plan = Some(Arc::new(recorded));
+            match recorded.root_decision() {
+                Some(NodeDecision::Scheme(_)) => {
+                    if let Some(current) = &mut self.plan {
+                        Arc::make_mut(current).merge(recorded, false);
+                    } else {
+                        self.plan = Some(Arc::new(recorded));
+                    }
+                }
+                // A fresh search found nothing smaller than the canonical array: the winner was
+                // challenged and nothing replaced it. Restart its replay count, or the next
+                // windows stay one chunk wide (see `max_snapshot_chunks`) until a chunk records
+                // a scheme, and a tail of such chunks compresses one at a time.
+                Some(NodeDecision::Unchanged) => {
+                    if let Some(current) = &mut self.plan {
+                        Arc::make_mut(current).restart_replays();
+                    }
+                }
+                None => {}
             }
         }
     }

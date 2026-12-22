@@ -140,6 +140,45 @@ fn a_column_replays_its_winner_until_the_challenge() -> VortexResult<()> {
 }
 
 #[test]
+fn a_challenge_that_keeps_the_canonical_array_reopens_the_window() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressor = counting_compressor();
+    let mut column = stateful(&compressor);
+
+    // Chunk 0 searches and chunks 1..=8 replay its winner, so the next chunk is due to be
+    // challenged and the window narrows to that one chunk.
+    for seed in 0..9 {
+        let chunk = ints(4096, 1000, seed);
+        let compressed = column.compress(&chunk, &mut ctx)?;
+        assert_arrays_eq!(compressed, chunk, &mut ctx);
+    }
+    assert_eq!(column.snapshot().max_chunks().get(), 1);
+
+    // Integers over the whole u64 range: no scheme beats the canonical array, so each chunk
+    // is searched afresh, stays canonical, and the challenge records no new winner.
+    for seed in 100..103 {
+        let chunk = ints(4096, u64::MAX, seed);
+        let before = searches();
+        let compressed = column.compress(&chunk, &mut ctx)?;
+        assert_arrays_eq!(compressed, chunk, &mut ctx);
+        assert!(
+            searches() > before,
+            "chunk with seed {seed} was not searched afresh"
+        );
+        assert_eq!(
+            compressed.nbytes(),
+            chunk.nbytes(),
+            "chunk with seed {seed} was compressed, so no scheme lost to the canonical array"
+        );
+        assert!(
+            column.snapshot().max_chunks().get() > 1,
+            "the window stays one chunk wide after an incompressible chunk (seed {seed})"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_chunk_whose_ratio_drifts_is_searched_again() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let compressor = counting_compressor();
