@@ -27,7 +27,6 @@ use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::aggregate_fn::fns::null_count::NullCount;
 use vortex_array::aggregate_fn::fns::uncompressed_size_in_bytes::UncompressedSizeInBytes;
 use vortex_array::arrays::ConstantArray;
-use vortex_array::arrays::Struct;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBin;
 use vortex_array::arrays::VarBinViewArray;
@@ -123,7 +122,6 @@ pub fn accumulate_stats_with_additional(
             let mut exec_ctx = exec_ctx.clone();
             handle.spawn_cpu(move || {
                 let (sequence_id, chunk) = item?;
-                let chunk = offsets_to_views(chunk, &mut exec_ctx)?;
                 let stats = accumulator.chunk_stats(&chunk, &mut exec_ctx)?;
                 Ok::<_, VortexError>((sequence_id, chunk, stats))
             })
@@ -143,39 +141,6 @@ pub fn accumulate_stats_with_additional(
     .sendable();
 
     Ok((accumulator, stream))
-}
-
-/// `chunk` with its [`VarBin`] columns, also those in nested structs, as [`VarBinView`]s.
-///
-/// Every statistic, and every strategy that writes a string column, reads views. Each would
-/// otherwise build a view per row from the column's offsets and drop them again.
-///
-/// [`VarBinView`]: vortex_array::arrays::VarBinView
-fn offsets_to_views(chunk: ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
-    if chunk.is::<VarBin>() {
-        return Ok(chunk.execute::<VarBinViewArray>(ctx)?.into_array());
-    }
-    let Some(struct_array) = chunk.as_opt::<Struct>() else {
-        return Ok(chunk);
-    };
-    let fields = struct_array
-        .iter_unmasked_fields()
-        .map(|field| offsets_to_views(field.clone(), ctx))
-        .collect::<VortexResult<Vec<_>>>()?;
-    if fields
-        .iter()
-        .zip_eq(struct_array.iter_unmasked_fields())
-        .all(|(converted, field)| ArrayRef::ptr_eq(converted, field))
-    {
-        return Ok(chunk);
-    }
-    Ok(StructArray::try_new_with_dtype(
-        fields,
-        struct_array.struct_fields().clone(),
-        struct_array.len(),
-        struct_array.struct_validity(),
-    )?
-    .into_array())
 }
 
 /// One aggregate function's value over a file statistics entry.
@@ -418,6 +383,16 @@ impl StatsAccumulator {
     }
 
     fn push_chunk(&mut self, array: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<()> {
+        // Each statistic of a string column would build a view per row from the column's offsets,
+        // so they share one build. The views stay here: a slice of a view array keeps all of its
+        // data buffers, so a writer that cut them into row blocks could store strings repeatedly.
+        if self.aggregates.len() > 1 && array.is::<VarBin>() {
+            let views = array.clone().execute::<VarBinViewArray>(ctx)?.into_array();
+            self.push_chunk(&views, ctx)?;
+            // The writer stores the statistics cached on an array, and reads them back from it.
+            array.statistics().inherit_from(views.statistics());
+            return Ok(());
+        }
         for (_, accumulator, _) in &mut self.aggregates {
             accumulator.accumulate(array, ctx)?;
         }
@@ -1034,20 +1009,27 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::LazyLock;
 
+    use futures::TryStreamExt;
     use rstest::rstest;
     use vortex_array::ArrayContext;
+    use vortex_array::ArrayId;
+    use vortex_array::ArrayVTable;
+    use vortex_array::Columnar;
     use vortex_array::IntoArray;
+    use vortex_array::aggregate_fn::AggregateArgs;
+    use vortex_array::aggregate_fn::AggregateFnId;
     use vortex_array::aggregate_fn::AggregateFnVTable;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::PrimitiveArray;
+    use vortex_array::arrays::Struct;
     use vortex_array::arrays::VarBinArray;
     use vortex_array::arrays::VarBinView;
-    use vortex_array::assert_arrays_eq;
     use vortex_array::builders::ArrayBuilder;
     use vortex_array::builders::VarBinViewBuilder;
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
+    use vortex_array::expr::stats::StatsProvider;
     use vortex_array::scalar::PValue;
     use vortex_array::scalar::ScalarValue;
     use vortex_array::validity::Validity;
@@ -1057,6 +1039,8 @@ mod tests {
     use vortex_utils::aliases::hash_set::HashSet;
 
     use super::*;
+    use crate::sequence::SequenceId;
+    use crate::sequence::SequentialArrayStreamExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 
@@ -1825,54 +1809,130 @@ mod tests {
         Ok(())
     }
 
-    /// A chunk that holds `strings` as a column and within a nullable struct, beside integers.
-    fn strings_chunk(strings: &ArrayRef) -> VortexResult<ArrayRef> {
-        let validity = Validity::from_iter([true, false, true]);
-        let nested = StructArray::try_new(
-            FieldNames::from(["s"]),
-            [strings.clone()],
-            strings.len(),
-            validity,
-        )?;
-        Ok(StructArray::try_new(
-            FieldNames::from(["a", "s", "nested"]),
-            [
-                buffer![1i32, 2, 3].into_array(),
-                strings.clone(),
-                nested.into_array(),
-            ],
-            strings.len(),
-            Validity::NonNullable,
-        )?
-        .into_array())
+    /// An aggregate that notes the encoding of each array it reads.
+    #[derive(Clone, Debug)]
+    struct ArraysRead(Arc<Mutex<Vec<ArrayId>>>);
+
+    impl AggregateFnVTable for ArraysRead {
+        type Options = EmptyOptions;
+        type Partial = ();
+
+        #[expect(clippy::disallowed_methods, reason = "test-only id")]
+        fn id(&self) -> AggregateFnId {
+            AggregateFnId::new("vortex.test.arrays_read")
+        }
+
+        fn return_dtype(&self, options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+            self.partial_dtype(options, input_dtype)
+        }
+
+        fn partial_dtype(&self, _options: &Self::Options, input_dtype: &DType) -> Option<DType> {
+            input_dtype
+                .is_utf8()
+                .then_some(DType::Bool(Nullability::Nullable))
+        }
+
+        fn empty_partial(&self, _args: AggregateArgs<'_, Self::Options>) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn partial_from_scalar(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _scalar: &Scalar,
+        ) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn merge_partials(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _first: (),
+            _second: (),
+        ) -> VortexResult<()> {
+            Ok(())
+        }
+
+        fn to_scalar(
+            &self,
+            args: AggregateArgs<'_, Self::Options>,
+            _partial: &(),
+        ) -> VortexResult<Scalar> {
+            Ok(Scalar::null(args.partial_dtype.clone()))
+        }
+
+        fn is_saturated(&self, _args: AggregateArgs<'_, Self::Options>, _partial: &()) -> bool {
+            false
+        }
+
+        fn try_accumulate(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _state: &mut (),
+            batch: &ArrayRef,
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<bool> {
+            self.0.lock().push(batch.encoding_id());
+            Ok(true)
+        }
+
+        fn accumulate(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            _state: &mut (),
+            _batch: &Columnar,
+            _ctx: &mut ExecutionCtx,
+        ) -> VortexResult<()> {
+            vortex_bail!("every batch is read by `try_accumulate`")
+        }
+
+        fn finalize(
+            &self,
+            _args: AggregateArgs<'_, Self::Options>,
+            states: ArrayRef,
+        ) -> VortexResult<ArrayRef> {
+            Ok(states)
+        }
+
+        fn finalize_scalar(
+            &self,
+            args: AggregateArgs<'_, Self::Options>,
+            _partial: &(),
+        ) -> VortexResult<Scalar> {
+            Ok(Scalar::null(args.return_dtype.clone()))
+        }
     }
 
-    #[test]
-    fn string_columns_leave_the_stats_as_views() -> VortexResult<()> {
-        let values = [Some("inlined"), None, Some("longer than an inlined view")];
-        let dtype = DType::Utf8(Nullability::Nullable);
-        let views = strings_chunk(&VarBinViewArray::from_iter(values, dtype.clone()).into_array())?;
-        let offsets = strings_chunk(&VarBinArray::from_iter(values, dtype).into_array())?;
+    /// The statistics of a string column share one conversion to views, and the writer gets the
+    /// column as it came, with the statistics cached on it.
+    #[tokio::test]
+    async fn file_stats_build_views_once_and_pass_the_offsets_on() -> VortexResult<()> {
+        let strings = VarBinArray::from_iter(
+            [Some("inlined"), None, Some("longer than an inlined view")],
+            DType::Utf8(Nullability::Nullable),
+        )
+        .into_array();
+        let chunk = StructArray::from_fields(&[("s", strings.clone())])?.into_array();
+        let read = Arc::new(Mutex::new(Vec::new()));
+        let (pointer, _eof) = SequenceId::root().split();
+        let (_stats, chunks) = accumulate_stats(
+            chunk.to_array_stream().sequenced(pointer),
+            Some(Arc::from([
+                ArraysRead(Arc::clone(&read)).bind(EmptyOptions),
+                agg(Stat::NullCount),
+            ])),
+            &SESSION,
+            true,
+            true,
+            &LayoutWriterContext::new(ArrayContext::empty()),
+        )?;
+        let chunks: Vec<_> = chunks.try_collect().await?;
 
-        let mut ctx = SESSION.create_execution_ctx();
-        let converted = offsets_to_views(offsets.clone(), &mut ctx)?;
-        assert_eq!(converted.dtype(), offsets.dtype());
-        assert_arrays_eq!(converted, offsets, &mut ctx);
-
-        let root = converted.as_::<Struct>();
-        let nested = root.unmasked_field(2).as_::<Struct>();
-        assert!(root.unmasked_field(1).is::<VarBinView>());
-        assert!(nested.unmasked_field(0).is::<VarBinView>());
-        assert!(ArrayRef::ptr_eq(
-            root.unmasked_field(0),
-            offsets.as_::<Struct>().unmasked_field(0)
-        ));
-
-        // A chunk without offsets passes through as it is.
-        assert!(ArrayRef::ptr_eq(
-            &offsets_to_views(views.clone(), &mut ctx)?,
-            &views
-        ));
+        assert_eq!(*read.lock(), [VarBinView.id()]);
+        assert_eq!(chunks.len(), 1);
+        let column = chunks[0].1.as_::<Struct>().unmasked_field(0).clone();
+        assert!(ArrayRef::ptr_eq(&column, &strings));
+        assert!(column.statistics().get(Stat::NullCount).is_exact());
         Ok(())
     }
 
