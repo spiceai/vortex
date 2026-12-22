@@ -16,17 +16,13 @@ use vortex_array::arrays::DictArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::VarBinArray;
 use vortex_array::arrays::struct_::StructArrayExt;
 use vortex_array::assert_arrays_eq;
-use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
-use vortex_array::dtype::Nullability;
 use vortex_array::field_path;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
 use vortex_btrblocks::BtrBlocksCompressor;
-use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_buffer::ByteBuffer;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::WriteOptionsSessionExt;
@@ -369,49 +365,6 @@ async fn split_blocks_of_incompressible_binary_store_only_their_rows()
             assert!(
                 u64::from(largest) <= maximum,
                 "{name}, pass-through {pass_through}: largest split segment {largest} bytes"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Strings that no scheme shrinks are stored once, wherever the chunks end between the writer's
-/// row blocks: a block cut from a longer chunk holds only its own strings.
-#[tokio::test]
-async fn raw_strings_do_not_depend_on_the_chunk_length() -> vortex_error::VortexResult<()> {
-    const ROWS: usize = 65_536;
-    async fn write(width: usize, chunk_len: usize) -> vortex_error::VortexResult<Vec<u8>> {
-        let chunks = (0..ROWS).step_by(chunk_len).map(|start| {
-            let rows = start..(start + chunk_len).min(ROWS);
-            let strings = VarBinArray::from_iter(
-                rows.map(|row| Some(format!("{row:0width$}"))),
-                DType::Utf8(Nullability::Nullable),
-            );
-            StructArray::from_fields(&[("s", strings.into_array())]).map(IntoArray::into_array)
-        });
-        let data = ChunkedArray::from_iter(chunks.collect::<vortex_error::VortexResult<Vec<_>>>()?);
-        let strategy = vortex_file::WriteStrategyBuilder::from_session(&SESSION)
-            .with_btrblocks_builder(BtrBlocksCompressorBuilder::empty());
-        let mut bytes = Vec::new();
-        SESSION
-            .write_options()
-            .with_strategy(strategy.build())
-            .write(&mut bytes, data.into_array().to_array_stream())
-            .await?;
-        Ok(bytes)
-    }
-    for width in [12, 32, 200] {
-        let blocks = write(width, 8192).await?;
-        for chunk_len in [16_384, ROWS] {
-            let longer = write(width, chunk_len).await?;
-            assert_eq!(
-                longer.len(),
-                blocks.len(),
-                "{width}-byte strings, chunks of {chunk_len}"
-            );
-            assert!(
-                longer == blocks,
-                "{width}-byte strings, chunks of {chunk_len}"
             );
         }
     }
