@@ -147,6 +147,9 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// Returns the stats generation options this scheme requires. The compressor merges all
     /// eligible schemes' options before generating stats so that a single stats pass satisfies
     /// every scheme.
+    ///
+    /// A scheme must not depend on a statistic that it does not request here. Its estimate sees
+    /// only the statistics it requests, and inside a sample that estimate is also its output.
     fn stats_options(&self) -> GenerateStatsOptions {
         GenerateStatsOptions::default()
     }
