@@ -5,9 +5,14 @@
 
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 use futures::StreamExt;
 use futures::pin_mut;
+use vortex_array::ArrayId;
+use vortex_array::Canonical;
+use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::BoolArray;
@@ -22,8 +27,15 @@ use vortex_array::dtype::FieldNames;
 use vortex_array::field_path;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
+use vortex_btrblocks::ArrayAndStats;
 use vortex_btrblocks::BtrBlocksCompressor;
+use vortex_btrblocks::BtrBlocksCompressorBuilder;
+use vortex_btrblocks::CascadingCompressor;
+use vortex_btrblocks::CompressorContext;
+use vortex_btrblocks::Scheme;
 use vortex_buffer::ByteBuffer;
+use vortex_compressor::scheme::CompressionEstimate;
+use vortex_compressor::scheme::EstimateVerdict;
 use vortex_file::OpenOptionsSessionExt;
 use vortex_file::WriteOptionsSessionExt;
 use vortex_io::session::RuntimeSession;
@@ -312,9 +324,10 @@ async fn file_and_largest_segment(
     let mut builder =
         vortex_file::WriteStrategyBuilder::from_session(&SESSION).with_data_block_max_bytes(max);
     if pass_through {
-        builder = builder.with_compressor(
-            |chunk: &vortex_array::ArrayRef, _: &mut vortex_array::ExecutionCtx| Ok(chunk.clone()),
-        );
+        builder =
+            builder.with_compressor(|chunk: &vortex_array::ArrayRef, _: &mut ExecutionCtx| {
+                Ok(chunk.clone())
+            });
     }
     let mut bytes = Vec::new();
     SESSION
@@ -424,6 +437,123 @@ async fn write_bytes(
         .write(&mut bytes, data.to_array_stream())
         .await?;
     Ok(bytes)
+}
+
+static STRING_SEARCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// A scheme that never wins, and counts the searches of string chunks that estimate it.
+#[derive(Debug)]
+struct StringSearchCounter;
+
+impl Scheme for StringSearchCounter {
+    fn scheme_name(&self) -> &'static str {
+        "test.string_search_counter"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches!(canonical, Canonical::VarBinView(_))
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        if !compress_ctx.is_sample() {
+            STRING_SEARCHES.fetch_add(1, Ordering::Relaxed);
+        }
+        CompressionEstimate::Verdict(EstimateVerdict::Skip)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> vortex_error::VortexResult<vortex_array::ArrayRef> {
+        unreachable!("a skipped scheme is never compressed with")
+    }
+}
+
+/// A column written as many dictionary runs searches for the encoding of its values less than a
+/// third as often as when every run searches. It takes at most 1% more bytes, and the same ones in
+/// every write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dictionary_runs_share_their_encoding_choice() -> vortex_error::VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Every line twice in a row, in 512-row stretches of short and long lines: 1 MiB of values
+    // ends a run, so these 30 MiB make about 30 runs.
+    let rows = 120_000;
+    let lines = vortex_array::arrays::VarBinViewArray::from_iter_str((0..rows).map(|row| {
+        let line = row as u64 / 2;
+        let ids = if (line / 256).is_multiple_of(2) {
+            8
+        } else {
+            48
+        };
+        let ids: String = (0..ids)
+            .map(|id| {
+                format!(
+                    " {:016x}",
+                    (line * 64 + id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                )
+            })
+            .collect();
+        format!("GET /api/v1/orders/{line} handled by checkout{ids}")
+    }))
+    .into_array();
+    let data = StructArray::new(
+        FieldNames::from(["line"]),
+        vec![lines],
+        rows,
+        Validity::NonNullable,
+    )
+    .into_array();
+    let builder = || {
+        vortex_file::WriteStrategyBuilder::from_session(&SESSION).with_btrblocks_builder(
+            BtrBlocksCompressorBuilder::from_session(&SESSION)
+                .with_new_scheme(&StringSearchCounter),
+        )
+    };
+    let without = write_bytes(&data, builder().with_plan_reuse(None)).await?;
+    let searches_without = STRING_SEARCHES.swap(0, Ordering::Relaxed);
+    let first = write_bytes(&data, builder()).await?;
+    let searches = STRING_SEARCHES.swap(0, Ordering::Relaxed);
+    assert!(
+        searches_without >= 30,
+        "too few searches to compare: {searches_without}"
+    );
+    assert!(
+        searches * 3 < searches_without,
+        "{searches} searches with reuse, {searches_without} without"
+    );
+    assert!(
+        first.len() * 100 <= without.len() * 101,
+        "{} bytes with reuse, {} without",
+        first.len(),
+        without.len()
+    );
+    for _ in 0..2 {
+        assert!(
+            write_bytes(&data, builder()).await? == first,
+            "a rewrite changed the bytes"
+        );
+    }
+    let read = SESSION
+        .open_options()
+        .open_buffer(ByteBuffer::from(first))?
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
+    assert_arrays_eq!(read, data, &mut ctx);
+    Ok(())
 }
 
 /// With plan reuse (the default), a file reads back exactly as written and is byte-identical

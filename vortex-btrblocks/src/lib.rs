@@ -88,6 +88,8 @@ pub use vortex_compressor::CompressionPlan;
 pub use vortex_compressor::CompressionUpdate;
 pub use vortex_compressor::CompressorSnapshot;
 pub use vortex_compressor::PlanReuseOptions;
+pub use vortex_compressor::RunChoice;
+pub use vortex_compressor::RunCompressor;
 pub use vortex_compressor::StatefulCompressor;
 pub use vortex_compressor::scheme::CompressorContext;
 pub use vortex_compressor::scheme::MAX_CASCADE;

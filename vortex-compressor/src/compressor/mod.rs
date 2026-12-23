@@ -7,12 +7,15 @@ mod cascade;
 mod constant;
 pub(crate) mod plan;
 pub(crate) mod reuse;
+mod runs;
 mod sample;
 mod select;
 mod stateful;
 mod structural;
 
 pub use reuse::PlanReuseOptions;
+pub use runs::RunChoice;
+pub use runs::RunCompressor;
 pub use stateful::CompressionUpdate;
 pub use stateful::CompressorSnapshot;
 pub use stateful::StatefulCompressor;

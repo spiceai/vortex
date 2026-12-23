@@ -597,7 +597,7 @@ impl CascadingCompressor {
                 let challenged = options
                     .challenge_after()
                     .is_some_and(|limit| history.replays() >= limit);
-                if !challenged && history.ratio_within(ratio, options.max_ratio_deviation()) {
+                if !challenged && history.keeps(ratio, &options) {
                     record(
                         node,
                         attempt,

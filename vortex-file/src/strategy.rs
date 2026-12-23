@@ -272,14 +272,17 @@ impl WriteStrategyBuilder {
         .with_block_size_maximum(self.data_block_max_bytes);
 
         // 2.1. | 3.1. compress stats tables and dict values.
-        let stats_compressor: Arc<dyn CompressorPlugin> = match compressor {
+        let (stats_compressor, run_compressor): (Arc<dyn CompressorPlugin>, _) = match compressor {
             CompressorConfig::BtrBlocks(builder) => {
-                Arc::new(with_plan_reuse(builder.build(), plan_reuse))
+                let compressor = with_plan_reuse(builder.build(), plan_reuse);
+                let run_compressor = compressor.run_compressor();
+                (Arc::new(compressor), run_compressor)
             }
-            CompressorConfig::Opaque(compressor) => compressor,
+            CompressorConfig::Opaque(compressor) => (compressor, None),
         };
         let compress_then_flat =
-            CompressingStrategy::new(flat, Arc::clone(&stats_compressor)).with_stateful(stateful);
+            CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&stats_compressor))
+                .with_stateful(stateful);
 
         // 3. apply dict encoding or fallback
         let probe_compressor = if let Some(probe_compressor) = self.probe_compressor {
@@ -287,16 +290,27 @@ impl WriteStrategyBuilder {
         } else {
             Arc::clone(&stats_compressor)
         };
-        let dict = DictStrategy::new(
-            coalescing.clone(),
-            compress_then_flat.clone(),
-            coalescing,
-            DictLayoutOptions {
-                probe_len: self.row_block_size,
-                ..Default::default()
-            },
-            probe_compressor,
-        );
+        let dict_options = DictLayoutOptions {
+            probe_len: self.row_block_size,
+            ..Default::default()
+        };
+        let dict = match run_compressor {
+            Some(run_compressor) => DictStrategy::new(
+                coalescing.clone(),
+                flat,
+                coalescing,
+                dict_options,
+                probe_compressor,
+            )
+            .with_run_compressor(run_compressor),
+            None => DictStrategy::new(
+                coalescing.clone(),
+                compress_then_flat.clone(),
+                coalescing,
+                dict_options,
+                probe_compressor,
+            ),
+        };
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
 
