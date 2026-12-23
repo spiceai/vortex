@@ -211,12 +211,14 @@ impl LayoutStrategy for DictStrategy {
 
         // Wrap up the dict stream to yield pairs of (codes_stream, values_future).
         // Each of these pairs becomes a child dict layout.
-        let mut run_choices = self.run_compressor.clone().map(RunChoices::new);
-        let mut run_ctx = session.create_execution_ctx();
+        let mut run_choices = self
+            .run_compressor
+            .clone()
+            .map(|compressor| RunChoices::new(compressor, session.clone()));
         let dict_stream = dict_stream
             .map(move |chunk| match (chunk?, &mut run_choices) {
                 (DictionaryChunk::Values((id, RunValues::Ready(Ok(values)))), Some(choices)) => {
-                    let values = choices.next_run(values, &mut run_ctx);
+                    let values = choices.next_run(values);
                     Ok(DictionaryChunk::Values((id, values)))
                 }
                 (chunk, _) => Ok(chunk),
