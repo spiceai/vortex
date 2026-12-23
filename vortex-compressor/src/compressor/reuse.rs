@@ -31,6 +31,8 @@ pub struct PlanReuseOptions {
     /// Number of replays before challenging with a fresh selection, or `None` to challenge only
     /// on ratio drift.
     challenge_after: Option<usize>,
+    /// Whether a replay may exceed the baseline ratio by any factor.
+    any_better_ratio: bool,
 }
 
 impl Default for PlanReuseOptions {
@@ -38,6 +40,7 @@ impl Default for PlanReuseOptions {
         Self {
             max_ratio_deviation: 0.1,
             challenge_after: Some(8),
+            any_better_ratio: false,
         }
     }
 }
@@ -71,6 +74,22 @@ impl PlanReuseOptions {
     pub fn with_challenge_after(mut self, replays: Option<usize>) -> Self {
         self.challenge_after = replays;
         self
+    }
+
+    /// These options with replays that keep a decision at any better ratio, and at a ratio down to
+    /// `max_ratio_deviation` below the baseline.
+    pub(crate) fn unless_much_worse(self, max_ratio_deviation: f64) -> Self {
+        Self {
+            max_ratio_deviation: self.max_ratio_deviation.max(max_ratio_deviation),
+            any_better_ratio: true,
+            ..self
+        }
+    }
+
+    /// Whether a replay with `ratio` keeps a decision whose baseline ratio is `baseline`.
+    pub(crate) fn keeps(&self, ratio: f64, baseline: f64) -> bool {
+        (self.any_better_ratio && ratio >= baseline)
+            || ratio_within(ratio, baseline, self.max_ratio_deviation)
     }
 
     /// The largest allowed reciprocal ratio deviation.
@@ -144,6 +163,17 @@ impl NodePlan {
         self.replays = 0;
     }
 
+    /// This node's own decision for later chunks, without its children's. `None` if the node
+    /// replayed an earlier decision, or needed none.
+    pub(crate) fn into_own_choice(self) -> Option<Self> {
+        let selected = self.selected?;
+        let chosen = selected.reset_baseline || selected.decision == NodeDecision::Unchanged;
+        chosen.then(|| Self {
+            selected: Some(selected),
+            ..Self::default()
+        })
+    }
+
     /// Merges a recorded subtree into this committed plan, in chunk order.
     pub(crate) fn merge(&mut self, incoming: Self, parent_replanned: bool) {
         let Some(selected) = incoming.selected else {
@@ -182,7 +212,7 @@ impl NodePlan {
 }
 
 /// Returns `true` if `ratio` lies within `[baseline * (1 - d), baseline / (1 - d)]`.
-pub(crate) fn ratio_within(ratio: f64, baseline: f64, max_deviation: f64) -> bool {
+fn ratio_within(ratio: f64, baseline: f64, max_deviation: f64) -> bool {
     let keep = 1.0 - max_deviation;
     ratio >= baseline * keep && ratio * keep <= baseline
 }
@@ -215,11 +245,11 @@ impl NodeHistory {
             .map_or(0, |node| node.replays.saturating_add(self.replays_offset))
     }
 
-    /// Returns `true` if `ratio` is within `max_deviation` of [`Self::baseline_ratio`], and
+    /// Returns `true` if `options` keep the recorded decision for a replay with `ratio`, and
     /// `false` when no baseline ratio has been recorded yet.
-    pub(crate) fn ratio_within(&self, ratio: f64, max_deviation: f64) -> bool {
+    pub(crate) fn keeps(&self, ratio: f64, options: &PlanReuseOptions) -> bool {
         self.baseline_ratio()
-            .is_some_and(|baseline| ratio_within(ratio, baseline, max_deviation))
+            .is_some_and(|baseline| options.keeps(ratio, baseline))
     }
 }
 

@@ -65,7 +65,7 @@ impl CascadingCompressor {
     }
 
     /// Compresses `array` while recording decisions into an isolated root [`NodeRecorder`].
-    fn compress_into_node(
+    pub(super) fn compress_into_node(
         &self,
         array: &ArrayRef,
         snapshot: Option<Arc<NodePlan>>,

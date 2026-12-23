@@ -424,7 +424,7 @@ impl LayoutStrategy for CompressingStrategy {
 
 /// Computes the statistics of `chunk` prior to compression. The exact uncompressed size is
 /// measured once here and cached for the compressor.
-fn compute_chunk_stats(
+pub(crate) fn compute_chunk_stats(
     chunk: &ArrayRef,
     stats: &[Stat],
     ctx: &mut ExecutionCtx,

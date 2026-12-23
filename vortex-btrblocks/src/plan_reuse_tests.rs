@@ -33,6 +33,7 @@ use crate::BtrBlocksCompressorBuilder;
 use crate::CascadingCompressor;
 use crate::CompressorContext;
 use crate::PlanReuseOptions;
+use crate::RunChoice;
 use crate::SESSION;
 use crate::Scheme;
 use crate::StatefulCompressor;
@@ -42,6 +43,9 @@ thread_local! {
     /// How many times [`SearchCounter`] was estimated on this thread: once per search of an
     /// integer node, and never by a replay.
     static SEARCHES: Cell<usize> = const { Cell::new(0) };
+    /// How many times [`StringSearchCounter`] was estimated on this thread: once per search of a
+    /// string chunk.
+    static STRING_SEARCHES: Cell<usize> = const { Cell::new(0) };
     /// How many times [`SmallIntsOnly`] compressed on this thread.
     static SMALL_INTS_COMPRESSED: Cell<usize> = const { Cell::new(0) };
 }
@@ -76,6 +80,46 @@ impl Scheme for SearchCounter {
         // Samples estimate too; count only the search of the array itself.
         if !compress_ctx.is_sample() {
             SEARCHES.with(|searches| searches.set(searches.get() + 1));
+        }
+        CompressionEstimate::Verdict(EstimateVerdict::Skip)
+    }
+
+    fn compress(
+        &self,
+        _compressor: &CascadingCompressor,
+        _data: &ArrayAndStats,
+        _compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        unreachable!("a skipped scheme is never compressed with")
+    }
+}
+
+/// [`SearchCounter`] for strings.
+#[derive(Debug)]
+struct StringSearchCounter;
+
+impl Scheme for StringSearchCounter {
+    fn scheme_name(&self) -> &'static str {
+        "test.string_search_counter"
+    }
+
+    fn matches(&self, canonical: &Canonical) -> bool {
+        matches!(canonical, Canonical::VarBinView(_))
+    }
+
+    fn produced_encodings(&self) -> Vec<ArrayId> {
+        Vec::new()
+    }
+
+    fn expected_compression_ratio(
+        &self,
+        _data: &ArrayAndStats,
+        compress_ctx: CompressorContext,
+        _exec_ctx: &mut ExecutionCtx,
+    ) -> CompressionEstimate {
+        if !compress_ctx.is_sample() {
+            STRING_SEARCHES.with(|searches| searches.set(searches.get() + 1));
         }
         CompressionEstimate::Verdict(EstimateVerdict::Skip)
     }
@@ -138,6 +182,118 @@ fn a_column_replays_its_winner_until_the_challenge() -> VortexResult<()> {
     assert!(per_chunk[0] > 0, "{per_chunk:?}");
     assert_eq!(&per_chunk[1..9], &[0; 8], "{per_chunk:?}");
     assert!(per_chunk[9] > 0, "{per_chunk:?}");
+    Ok(())
+}
+
+/// Compresses `runs` as the dictionary runs of one column, each of which knows the choice of the
+/// last run that was due for a search, and as chunks searched on their own. Returns the runs that
+/// searched for their own scheme, and both outputs.
+fn compress_runs(runs: &[ArrayRef]) -> VortexResult<(Vec<usize>, Vec<ArrayRef>, Vec<ArrayRef>)> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .with_new_scheme(&StringSearchCounter)
+        .build();
+    let searched = runs
+        .iter()
+        .map(|run| compressor.compress(run, &mut ctx))
+        .collect::<VortexResult<_>>()?;
+    let shared = compressor
+        .0
+        .run_compressor()
+        .expect("plan reuse is on by default");
+    let mut last: Option<RunChoice> = None;
+    let mut searches = Vec::new();
+    let mut outputs = Vec::new();
+    for (index, run) in runs.iter().enumerate() {
+        let before = STRING_SEARCHES.with(Cell::get);
+        let earlier = last.as_ref().filter(|_| !shared.is_due(index));
+        let (compressed, own) = shared.compress(run, earlier, &mut ctx)?;
+        assert_arrays_eq!(compressed, run, &mut ctx);
+        assert_eq!(own.is_some(), STRING_SEARCHES.with(Cell::get) > before);
+        if shared.is_due(index) {
+            last = own;
+        }
+        if STRING_SEARCHES.with(Cell::get) > before {
+            searches.push(index);
+        }
+        outputs.push(compressed);
+    }
+    Ok((searches, outputs, searched))
+}
+
+/// 2,000 log lines that start with `text` and end with `ids` random ids.
+fn log_lines(text: &str, ids: usize, rng: &mut StdRng) -> ArrayRef {
+    VarBinViewArray::from_iter_str((0..2000).map(|_| {
+        let ids: String = (0..ids)
+            .map(|_| format!(" id={:016x}", rng.next_u64()))
+            .collect();
+        format!("{text}{ids}")
+    }))
+    .into_array()
+}
+
+/// Runs whose ratios differ by more than the 10% a stream allows, and which the same scheme
+/// suits, search once every nine runs, and are stored as a search of their own stores them.
+#[test]
+fn dictionary_runs_replay_the_scheme_of_the_run_itself() -> VortexResult<()> {
+    let mut rng = StdRng::seed_from_u64(7);
+    let text = "GET /api/v1/orders handled by checkout in 12 ms";
+    let longer = format!("{text}, tenant=default region=west zone=a cached=no");
+    let runs: Vec<ArrayRef> = (0..20)
+        .map(|run| log_lines(if run % 3 == 0 { text } else { &longer }, 1, &mut rng))
+        .collect();
+    let (searches, outputs, searched) = compress_runs(&runs)?;
+    let ratio = |run: usize| runs[run].nbytes() as f64 / searched[run].nbytes() as f64;
+    let drift = ratio(1) / ratio(0);
+    assert!((1.12..1.2).contains(&drift), "{drift}");
+    assert_eq!(searches, [0, 9, 18]);
+    assert_eq!(shapes(&outputs), shapes(&searched));
+    Ok(())
+}
+
+/// Runs 12 to 23 suit another scheme than the runs around them. The much worse ratio leads each
+/// run to search until one is due and chooses for its own kind, so the stale scheme costs few
+/// bytes.
+#[test]
+fn a_dictionary_run_with_a_much_worse_ratio_is_searched_afresh() -> VortexResult<()> {
+    let mut rng = StdRng::seed_from_u64(7);
+    let text = "GET /api/v1/orders handled by checkout in 12 ms";
+    let runs: Vec<ArrayRef> = (0..30)
+        .map(|run| log_lines(text, if (12..24).contains(&run) { 6 } else { 1 }, &mut rng))
+        .collect();
+    let (searches, outputs, searched) = compress_runs(&runs)?;
+    assert_ne!(searched[0].encoding_id(), searched[12].encoding_id());
+    // Runs 0, 9, 18 and 27 are due, and run 18 chooses the scheme for its own kind. The better
+    // ratios from run 24 on lead to no search.
+    assert_eq!(searches, [0, 9, 12, 13, 14, 15, 16, 17, 18, 27]);
+    let bytes = |runs: &[ArrayRef]| runs.iter().map(|run| run.nbytes()).sum::<u64>();
+    let (shared, own) = (bytes(&outputs), bytes(&searched));
+    assert!(shared * 100 <= own * 103, "{shared} bytes, {own} searched");
+    Ok(())
+}
+
+/// Without a replay limit in the options, a stream searches again only when its ratio drifts. A
+/// better ratio never leads a run to search, so runs keep a limit.
+#[test]
+fn dictionary_runs_always_search_again() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressor = counting_compressor()
+        .0
+        .with_plan_reuse(Some(PlanReuseOptions::default().with_challenge_after(None)));
+    let shared = compressor.run_compressor().expect("plan reuse is on");
+    let mut choice = None;
+    let mut per_run = Vec::new();
+    for run in 0..10 {
+        let before = searches();
+        let values = ints(4096, 1000, run as u64);
+        let earlier = choice.as_ref().filter(|_| !shared.is_due(run));
+        let (_, own) = shared.compress(&values, earlier, &mut ctx)?;
+        choice = own.or(choice);
+        per_run.push(searches() - before);
+    }
+    assert!(per_run[0] > 0 && per_run[9] > 0, "{per_run:?}");
+    assert_eq!(&per_run[1..9], &[0; 8], "{per_run:?}");
     Ok(())
 }
 
@@ -211,6 +367,23 @@ fn disabling_plan_reuse_makes_no_stateful_compressor() {
             .clone()
             .with_plan_reuse(None)
             .stateful()
+            .is_none()
+    );
+    assert!(
+        compressor
+            .0
+            .clone()
+            .with_plan_reuse(None)
+            .run_compressor()
+            .is_none()
+    );
+    let every_chunk = PlanReuseOptions::default().with_challenge_after(Some(0));
+    assert!(
+        compressor
+            .0
+            .clone()
+            .with_plan_reuse(Some(every_chunk))
+            .run_compressor()
             .is_none()
     );
     assert!(
