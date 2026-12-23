@@ -42,6 +42,8 @@ use super::plan::Decision;
 use super::plan::PlanState;
 use super::reuse::NodeDecision;
 use super::reuse::NodeRecorder;
+use super::select::Winner;
+use super::select::WinnerEstimate;
 use crate::scheme::CompressionEstimate;
 use crate::scheme::CompressorContext;
 use crate::scheme::DeferredEstimate;
@@ -434,7 +436,7 @@ impl CascadingCompressor {
                 .iter()
                 .copied()
                 .find(|scheme| scheme.id() == id)
-                .map(|scheme| (scheme, super::select::WinnerEstimate::AlwaysUse)),
+                .map(|scheme| Winner::new(scheme, WinnerEstimate::AlwaysUse)),
             None => None,
         };
         let from_plan = chosen.is_some();
@@ -447,60 +449,68 @@ impl CascadingCompressor {
         if let Some(plan) = compress_ctx.plan() {
             plan.record(
                 compress_ctx.cascade_history(),
-                chosen.map_or(Decision::Canonical, |(scheme, _)| {
-                    Decision::Scheme(scheme.id())
+                chosen.as_ref().map_or(Decision::Canonical, |winner| {
+                    Decision::Scheme(winner.scheme.id())
                 }),
             );
         }
-        let Some((winner, winner_estimate)) = chosen else {
+        let Some(Winner {
+            scheme: winner,
+            estimate: winner_estimate,
+            compressed: sampled,
+        }) = chosen
+        else {
             return Ok(Selection::Unchanged(data.into_array()));
         };
 
-        // Run the winning scheme's `compress`. On failure, emit an ERROR event carrying the
-        // scheme name and cascade history before propagating.
+        // Run the winning scheme's `compress`, unless estimating it already compressed all of the
+        // input. On failure, emit an ERROR event carrying the scheme name and cascade history
+        // before propagating.
         let error_ctx = trace::enabled_error_context(&compress_ctx);
         let _winner_span = trace::winner_compress_span(winner.id(), before_nbytes).entered();
-        let (winner_estimate, compressed) =
-            match winner.compress(self, &data, compress_ctx.clone(), exec_ctx) {
-                Ok(compressed) => (winner_estimate, compressed),
-                // A replayed scheme was chosen on other data, and some schemes accept a dtype yet
-                // reject data they cannot encode (a sequence needs evenly spaced values). Choose
-                // as if there were no plan; an error from that choice is a real failure.
-                Err(_) if from_plan => {
-                    let Some((winner, winner_estimate)) = self.choose_best_scheme(
-                        &eligible_schemes,
-                        &data,
-                        compress_ctx.clone(),
-                        exec_ctx,
-                    )?
-                    else {
-                        return Ok(Selection::Unchanged(data.into_array()));
-                    };
-                    let compressed = winner
-                        .compress(self, &data, compress_ctx, exec_ctx)
-                        .inspect_err(|err| {
-                            trace::scheme_compress_failed(
-                                winner.id(),
-                                before_nbytes,
-                                error_ctx.as_ref(),
-                                err,
-                            );
-                        })?;
-                    (winner_estimate, compressed)
-                }
-                Err(err) => {
-                    // NB: this is the only way we can tell which scheme panicked / bailed on their
-                    // data, especially for third-party schemes where the error site may not carry
-                    // any compressor context.
-                    trace::scheme_compress_failed(
-                        winner.id(),
-                        before_nbytes,
-                        error_ctx.as_ref(),
-                        &err,
-                    );
-                    return Err(err);
-                }
-            };
+        let result = match sampled {
+            Some(compressed) => Ok(compressed),
+            None => winner.compress(self, &data, compress_ctx.clone(), exec_ctx),
+        };
+        let (winner_estimate, compressed) = match result {
+            Ok(compressed) => (winner_estimate, compressed),
+            // A replayed scheme was chosen on other data, and some schemes accept a dtype yet
+            // reject data they cannot encode (a sequence needs evenly spaced values). Choose
+            // as if there were no plan; an error from that choice is a real failure.
+            Err(_) if from_plan => {
+                let Some(Winner {
+                    scheme: winner,
+                    estimate: winner_estimate,
+                    ..
+                }) = self.choose_best_scheme(
+                    &eligible_schemes,
+                    &data,
+                    compress_ctx.clone(),
+                    exec_ctx,
+                )?
+                else {
+                    return Ok(Selection::Unchanged(data.into_array()));
+                };
+                let compressed = winner
+                    .compress(self, &data, compress_ctx, exec_ctx)
+                    .inspect_err(|err| {
+                        trace::scheme_compress_failed(
+                            winner.id(),
+                            before_nbytes,
+                            error_ctx.as_ref(),
+                            err,
+                        );
+                    })?;
+                (winner_estimate, compressed)
+            }
+            Err(err) => {
+                // NB: this is the only way we can tell which scheme panicked / bailed on their
+                // data, especially for third-party schemes where the error site may not carry
+                // any compressor context.
+                trace::scheme_compress_failed(winner.id(), before_nbytes, error_ctx.as_ref(), &err);
+                return Err(err);
+            }
+        };
 
         let after_nbytes = compressed.nbytes();
         let actual_ratio = (after_nbytes != 0).then(|| before_nbytes as f64 / after_nbytes as f64);
@@ -688,7 +698,12 @@ impl CascadingCompressor {
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(ArrayRef, Arc<NodeRecorder>, SchemeId)>> {
         // Estimating candidates records nothing: only the winner's encoding is the node's.
-        let Some((winner, winner_estimate)) = self.choose_best_scheme(
+        // A node is never inside a sample, so its winner is still to be compressed.
+        let Some(Winner {
+            scheme: winner,
+            estimate: winner_estimate,
+            ..
+        }) = self.choose_best_scheme(
             eligible_schemes,
             data,
             compress_ctx.clone().with_node(None),

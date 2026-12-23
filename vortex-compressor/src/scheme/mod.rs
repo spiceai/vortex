@@ -147,6 +147,10 @@ pub trait Scheme: AsDynScheme + Debug + Send + Sync {
     /// Returns the stats generation options this scheme requires. The compressor merges all
     /// eligible schemes' options before generating stats so that a single stats pass satisfies
     /// every scheme.
+    ///
+    /// A scheme that estimates with [`DeferredEstimate::Sample`] must not depend on a statistic
+    /// that it does not request here. The compressor measures it by compressing a sample with
+    /// only the statistics it requests, and inside a sample that result can also be its output.
     fn stats_options(&self) -> GenerateStatsOptions {
         GenerateStatsOptions::default()
     }
