@@ -615,6 +615,7 @@ impl CascadingCompressor {
                     before_nbytes,
                     &compress_ctx,
                     node,
+                    Some(winner_id),
                     exec_ctx,
                 )? {
                     Some((fresh, fresh_attempt, fresh_id))
@@ -652,6 +653,7 @@ impl CascadingCompressor {
             before_nbytes,
             &compress_ctx,
             node,
+            None,
             exec_ctx,
         )? {
             Some((fresh, fresh_attempt, fresh_id)) => {
@@ -682,7 +684,9 @@ impl CascadingCompressor {
 
     /// Searches every eligible scheme as a stateless compression would, then compresses with
     /// the winner, recording its children into a fresh attempt at `node`. Returns `None` when no
-    /// scheme beats the input.
+    /// scheme beats the input, or when the winner is `replayed`, the scheme the caller has just
+    /// compressed `data` with.
+    #[expect(clippy::too_many_arguments)]
     fn fresh_selection(
         &self,
         eligible_schemes: &[&'static dyn Scheme],
@@ -690,6 +694,7 @@ impl CascadingCompressor {
         before_nbytes: u64,
         compress_ctx: &CompressorContext,
         node: &Arc<NodeRecorder>,
+        replayed: Option<SchemeId>,
         exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<(ArrayRef, Arc<NodeRecorder>, SchemeId)>> {
         // Estimating candidates records nothing: only the winner's encoding is the node's.
@@ -707,6 +712,11 @@ impl CascadingCompressor {
         else {
             return Ok(None);
         };
+
+        // The replay already compressed this data with this scheme and history.
+        if replayed == Some(winner.id()) {
+            return Ok(None);
+        }
 
         let attempt = node.for_attempt();
         let error_ctx = trace::enabled_error_context(compress_ctx);

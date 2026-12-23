@@ -42,6 +42,8 @@ thread_local! {
     /// How many times [`SearchCounter`] was estimated on this thread: once per search of an
     /// integer node, and never by a replay.
     static SEARCHES: Cell<usize> = const { Cell::new(0) };
+    /// How many times [`SmallIntsOnly`] compressed on this thread.
+    static SMALL_INTS_COMPRESSED: Cell<usize> = const { Cell::new(0) };
 }
 
 fn searches() -> usize {
@@ -464,8 +466,30 @@ impl Scheme for SmallIntsOnly {
             all_small(data, exec_ctx),
             "compressed with on data its estimate skips"
         );
+        SMALL_INTS_COMPRESSED.with(|count| count.set(count.get() + 1));
         BitPackingScheme::v1().compress(compressor, data, compress_ctx, exec_ctx)
     }
+}
+
+#[test]
+fn a_challenge_that_keeps_the_winner_compresses_the_chunk_once() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
+        .unrestricted()
+        .with_new_scheme(&SmallIntsOnly)
+        .build();
+    let mut column = stateful(&compressor);
+    let mut per_chunk = Vec::new();
+    for seed in 0..12 {
+        let before = SMALL_INTS_COMPRESSED.with(Cell::get);
+        let chunk = ints(4096, 1000, seed);
+        let compressed = column.compress(&chunk, &mut ctx)?;
+        assert_arrays_eq!(compressed, chunk, &mut ctx);
+        per_chunk.push(SMALL_INTS_COMPRESSED.with(Cell::get) - before);
+    }
+    // Chunk 9 is challenged, and the search picks the scheme that was just replayed.
+    assert_eq!(per_chunk, [1; 12]);
+    Ok(())
 }
 
 #[test]
