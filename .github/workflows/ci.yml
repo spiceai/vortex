@@ -43,7 +43,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
       - uses: spiraldb/actions/.github/actions/setup-uv@a746510eafaa926484c354541cfc49b2ec06cc63  # 0.18.6
@@ -122,7 +122,7 @@ jobs:
       MATURIN_PEP517_ARGS: "--profile ci"
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -174,7 +174,7 @@ jobs:
       MATURIN_PEP517_ARGS: "--profile ci"
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             with:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -211,7 +211,7 @@ jobs:
           || 'ubuntu-latest' }}
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -254,7 +254,7 @@ jobs:
             args: "--no-default-features --features tokio --all-targets -p vortex -p vortex-io -p vortex-file -p vortex-layout"
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -285,7 +285,7 @@ jobs:
           || 'ubuntu-latest' }}
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -312,7 +312,7 @@ jobs:
       RUSTFLAGS: "-A warnings"
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -334,7 +334,7 @@ jobs:
           || 'ubuntu-latest' }}
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -403,7 +403,7 @@ jobs:
           || 'ubuntu-latest' }}
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -440,7 +440,7 @@ jobs:
         --exclude gpu-scan-cli
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -579,7 +579,7 @@ jobs:
     runs-on: runs-on=${{ github.run_id }}/region=us-east-1/runner=arm64-ci-test/image=ubuntu26-full-arm64-pre-v2/extras=s3-cache/tag=rust-test-linux-arm64
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             with:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -638,7 +638,7 @@ jobs:
       VORTEX_EXPECT_CPU_FEATURES: ${{ matrix.config.expect }}
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             with:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -665,7 +665,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -715,7 +715,7 @@ jobs:
     timeout-minutes: ${{ github.repository == 'vortex-data/vortex' && 30 || 60 }}
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -749,7 +749,7 @@ jobs:
           || 'ubuntu-latest' }}
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3
@@ -900,7 +900,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             if: github.repository == 'vortex-data/vortex'
             with:
               sccache: s3

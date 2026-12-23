@@ -49,7 +49,7 @@ jobs:
           && format('runs-on={0}/region=us-east-1/runner=arm64-bench/tag={1}{2}', github.run_id, inputs.benchmark_id, github.event.pull_request.head.repo.fork == false && '/extras=s3-cache' || '')
           || 'ubuntu-latest' }}
     steps:
-      - uses: runs-on/action@v2
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
         if: github.event.pull_request.head.repo.fork == false
         with:
           sccache: s3
@@ -98,7 +98,7 @@ jobs:
       # this action wires the runner up to it. Without it `download-artifact` talks to an
       # uninitialised proxy and fails ListArtifacts with a non-JSON body. The build job
       # above already does this, which is why the upload half worked.
-      - uses: runs-on/action@v2
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
         if: github.event.pull_request.head.repo.fork == false
         with:
           sccache: s3
