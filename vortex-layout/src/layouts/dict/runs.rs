@@ -61,6 +61,11 @@ impl RunChoices {
     pub(super) fn next_run(&mut self, values: ArrayRef) -> RunValues {
         let run = self.next;
         self.next += 1;
+        // Once a search's choice is known, the earlier choices it might have fallen back to are
+        // no longer needed, so the runs after it hold only that choice.
+        if let Some(choice) = self.last.peek().cloned() {
+            self.last = futures::future::ready(choice).boxed().shared();
+        }
         if !self.compressor.is_due(run) {
             let compressor = self.compressor.clone();
             return RunValues::Uncompressed(values, compressor, self.last.clone());
@@ -177,9 +182,8 @@ mod tests {
     }
 
     impl Executor for CpuPool {
-        fn spawn(&self, fut: BoxFuture<'static, ()>) -> AbortHandleRef {
-            block_on(fut);
-            Box::new(NoAbort)
+        fn spawn(&self, _fut: BoxFuture<'static, ()>) -> AbortHandleRef {
+            unreachable!("compressing the values of a run spawns no futures")
         }
 
         fn spawn_cpu(&self, task: CpuTask) -> AbortHandleRef {
@@ -288,6 +292,46 @@ mod tests {
             let compressed = block_on(run_values.compress(&session))?;
             assert_arrays_eq!(compressed, values, &mut ctx);
         }
+        Ok(())
+    }
+
+    /// A run whose choice is still being searched for waits, and is woken once the search has
+    /// run.
+    #[test]
+    fn a_run_waiting_for_a_held_search_is_woken_when_it_runs() -> VortexResult<()> {
+        let pool = Arc::new(CpuPool::default());
+        let executor: Arc<dyn Executor> = Arc::<CpuPool>::clone(&pool);
+        let session = session_on(&executor);
+        let mut choices = RunChoices::new(run_compressor(&session), session.clone());
+
+        pool.hold();
+        let RunValues::Searching(search) = choices.next_run(values_of(0)) else {
+            panic!("run 0 is due for a search");
+        };
+        let follower_values = values_of(1);
+        let follower = choices.next_run(follower_values.clone());
+        assert!(matches!(follower, RunValues::Uncompressed(..)));
+
+        let (polled, pending) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let waiting_session = session.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut follower = Box::pin(follower.compress(&waiting_session));
+            let still_pending = block_on(futures::future::poll_immediate(&mut follower)).is_none();
+            drop(polled.send(still_pending));
+            // Blocks until the search's choice wakes it.
+            drop(done.send(block_on(follower)));
+        });
+        // The search is held, so the run after it cannot compress yet.
+        assert!(pending.recv().vortex_expect("the waiting thread polled its run"));
+        pool.release();
+        let compressed = finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .vortex_expect("the run after a held search is woken once the search runs");
+        assert!(waiter.join().is_ok());
+        block_on(search)?;
+        let mut ctx = session.create_execution_ctx();
+        assert_arrays_eq!(compressed?, follower_values, &mut ctx);
         Ok(())
     }
 }
