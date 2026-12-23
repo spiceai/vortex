@@ -4,9 +4,11 @@
 use std::sync::Arc;
 
 use arrow_array::Array;
+use arrow_array::ArrayRef as ArrowArrayRef;
 use arrow_array::BooleanArray;
 use arrow_array::DictionaryArray;
 use arrow_array::FixedSizeBinaryArray;
+use arrow_array::Float64Array;
 use arrow_array::Int8Array;
 use arrow_array::Int32Array;
 use arrow_array::Int64Array;
@@ -525,6 +527,48 @@ fn test_native_in_list_float(
         negated,
         batch,
     )
+}
+
+/// Either signed zero in the list matches both in the column, and dictionary encoding of the column
+/// or of the list does not change the answer. A hash join passes its build-side keys this way.
+#[rstest]
+fn test_native_in_list_signed_zero_ignores_dictionary_encoding(
+    #[values(false, true)] negated: bool,
+    #[values(0.0, -0.0)] listed_zero: f64,
+    #[values(DataType::Float16, DataType::Float32, DataType::Float64)] data_type: DataType,
+    #[values(false, true)] dictionary_column: bool,
+    #[values(false, true)] dictionary_list: bool,
+) -> anyhow::Result<()> {
+    let encode = |values: Vec<Option<f64>>, dictionary: bool| -> anyhow::Result<ArrowArrayRef> {
+        let keys = (0i32..)
+            .zip(&values)
+            .map(|(key, value)| value.map(|_| key))
+            .collect::<Int32Array>();
+        let values = cast(&Float64Array::from(values), &data_type)?;
+        if !dictionary {
+            return Ok(values);
+        }
+        Ok(Arc::new(DictionaryArray::<Int32Type>::try_new(
+            keys, values,
+        )?))
+    };
+    let column = encode(
+        vec![Some(0.0), Some(-0.0), Some(1.0), Some(2.0), None],
+        dictionary_column,
+    )?;
+    let batch = RecordBatch::try_from_iter([("a", column)])?;
+    let expr = df_expr::InListExpr::try_new_from_array(
+        Arc::new(df_expr::Column::new("a", 0)),
+        encode(vec![Some(listed_zero), Some(2.0)], dictionary_list)?,
+        negated,
+        &batch.schema(),
+    )?;
+
+    let matched = [Some(true), Some(true), Some(false), Some(true), None];
+    let expected = BooleanArray::from_iter(matched.map(|row| row.map(|row| row != negated)));
+    let datafusion = expr.evaluate(&batch)?.into_array(batch.num_rows())?;
+    assert_eq!(datafusion.as_ref(), &expected as &dyn Array);
+    assert_native_matches(Arc::new(expr), batch)
 }
 
 #[rstest]

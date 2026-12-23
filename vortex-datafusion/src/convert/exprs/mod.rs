@@ -810,7 +810,8 @@ impl ExpressionConverter for DefaultExpressionConverter {
 ///
 /// DataFusion's `IN` treats `0.0` and `-0.0` as equal but otherwise compares floats by their bits,
 /// so a NaN matches only the same NaN. Vortex's set lookup compares bits, so a converted list holds
-/// both zeros whenever DataFusion's list holds either.
+/// both zeros whenever DataFusion's list holds either. DataFusion compares a dictionary by its values,
+/// so a zero inside a dictionary scalar has a partner too.
 fn signed_zero_partner(value: &ScalarValue) -> Option<ScalarValue> {
     match value {
         ScalarValue::Float16(Some(zero)) if zero.to_f32() == 0.0 => {
@@ -822,6 +823,8 @@ fn signed_zero_partner(value: &ScalarValue) -> Option<ScalarValue> {
         ScalarValue::Float64(Some(zero)) if *zero == 0.0 => {
             Some(ScalarValue::Float64(Some(-*zero)))
         }
+        ScalarValue::Dictionary(key_type, value) => signed_zero_partner(value)
+            .map(|partner| ScalarValue::Dictionary(key_type.clone(), Box::new(partner))),
         _ => None,
     }
 }
