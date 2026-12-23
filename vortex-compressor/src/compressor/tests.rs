@@ -900,8 +900,11 @@ fn compressing_a_whole_array_does_not_reuse_its_estimate() -> VortexResult<()> {
     // The estimate of an array too short to sample also compresses all of it, but as a sample:
     // schemes may choose differently there, so the array is compressed again.
     let values = recorded_values(100);
-    let (compressed, lens) =
-        recorded_compress(vec![&RecordingNarrowScheme], CompressorContext::new(), &values)?;
+    let (compressed, lens) = recorded_compress(
+        vec![&RecordingNarrowScheme],
+        CompressorContext::new(),
+        &values,
+    )?;
 
     assert_eq!(compressed.dtype().as_ptype(), PType::I8);
     assert_eq!(lens, [100, 100]);
@@ -914,8 +917,11 @@ fn compressing_an_array_long_enough_to_sample_compresses_all_of_it_after_its_sam
     // The estimate compresses a sample, a subset of the values in another order; only
     // compressing the whole array again gives back every value.
     let values = recorded_values(8_192);
-    let (compressed, lens) =
-        recorded_compress(vec![&RecordingNarrowScheme], CompressorContext::new(), &values)?;
+    let (compressed, lens) = recorded_compress(
+        vec![&RecordingNarrowScheme],
+        CompressorContext::new(),
+        &values,
+    )?;
 
     assert_eq!(compressed.dtype().as_ptype(), PType::I8);
     assert_eq!(lens.len(), 2, "{lens:?}");

@@ -256,8 +256,8 @@ mod tests {
     /// stream goes on to the next runs while it is held. Once the searches run, last first, every
     /// run is still handed the choice of the last search before it, and decodes to its values.
     #[test]
-    fn a_due_search_runs_on_the_cpu_pool_and_does_not_hold_up_the_runs_after_it()
-    -> VortexResult<()> {
+    fn a_due_search_runs_on_the_cpu_pool_and_does_not_hold_up_the_runs_after_it() -> VortexResult<()>
+    {
         let pool = Arc::new(CpuPool::default());
         let executor: Arc<dyn Executor> = Arc::<CpuPool>::clone(&pool);
         let session = session_on(&executor);
@@ -282,7 +282,11 @@ mod tests {
                 searched = format!("{:?}", compressor.compress(&values, None, &mut ctx)?.1);
             }
             if let RunValues::Uncompressed(_, _, choice) = &run_values {
-                assert_eq!(format!("{:?}", block_on(choice.clone())), searched, "run {run}");
+                assert_eq!(
+                    format!("{:?}", block_on(choice.clone())),
+                    searched,
+                    "run {run}"
+                );
             }
             let compressed = block_on(run_values.compress(&session))?;
             assert_arrays_eq!(compressed, values, &mut ctx);
