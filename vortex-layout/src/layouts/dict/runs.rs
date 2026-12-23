@@ -125,6 +125,8 @@ fn compress(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use futures::executor::block_on;
     use futures::future::BoxFuture;
@@ -227,7 +229,7 @@ mod tests {
         let session = session_on(&pool);
         let compressor = run_compressor(&session);
         let mut ctx = session.create_execution_ctx();
-        let mut choices = RunChoices::new(compressor.clone(), session.clone());
+        let mut choices = RunChoices::new(compressor.clone(), session);
         let mut last = String::new();
         for run in 0..40_u32 {
             let values = values_of(run);
@@ -296,11 +298,11 @@ mod tests {
 
     /// Records whether the task it belongs to was woken.
     #[derive(Default)]
-    struct WokenFlag(std::sync::atomic::AtomicBool);
+    struct WokenFlag(AtomicBool);
 
     impl futures::task::ArcWake for WokenFlag {
         fn wake_by_ref(arc_self: &Arc<Self>) {
-            arc_self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            arc_self.0.store(true, Ordering::SeqCst);
         }
     }
 
@@ -327,11 +329,11 @@ mod tests {
         let mut follower = Box::pin(follower.compress(&session));
         // The search is held, so the run after it cannot compress yet.
         assert!(follower.poll_unpin(&mut cx).is_pending());
-        assert!(!woken.0.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!woken.0.load(Ordering::SeqCst));
 
         pool.release();
         assert!(
-            woken.0.load(std::sync::atomic::Ordering::SeqCst),
+            woken.0.load(Ordering::SeqCst),
             "the search woke the run waiting for its choice"
         );
         let std::task::Poll::Ready(compressed) = follower.poll_unpin(&mut cx) else {
