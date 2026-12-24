@@ -144,7 +144,7 @@ jobs:
           || 'windows-latest' }}
     timeout-minutes: 90
     steps:
-      - uses: runs-on/action@v2
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
         if: github.repository == 'vortex-data/vortex'
         with:
           sccache: s3
@@ -187,7 +187,7 @@ jobs:
             runner: runs-on=${{ github.run_id }}/region=us-east-1/runner=arm64-medium/image=ubuntu26-full-arm64-pre-v2/extras=s3-cache/tag=prepare-java-linux-arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: runs-on/action@v2
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
         if: github.repository == 'vortex-data/vortex'
         with:
           sccache: s3

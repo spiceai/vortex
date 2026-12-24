@@ -38,7 +38,7 @@ jobs:
         --sizes 4096,65536,262144,1048576,8388608 --concurrency 1,4,16,64
         --requests 64 --rounds 3 --warmup-seconds 20 --timeout-seconds 60
     steps:
-      - uses: runs-on/action@v2
+      - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
         with:
           sccache: s3
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
