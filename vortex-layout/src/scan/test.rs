@@ -9,17 +9,21 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 
+use futures::FutureExt;
+use futures::channel::oneshot;
 use parking_lot::Mutex;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::expr::BoundExpression;
+use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_io::runtime::BlockingRuntime;
@@ -34,6 +38,10 @@ use crate::ArrayFuture;
 use crate::LayoutReader;
 use crate::RowSplits;
 use crate::SplitRange;
+use crate::segments::SegmentFuture;
+use crate::segments::SegmentId;
+use crate::segments::SegmentSource;
+use crate::segments::WaitMarkedSegmentSource;
 use crate::session::LayoutSession;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
@@ -109,12 +117,107 @@ pub fn assert_bounded_scan(
     );
 }
 
+/// A [`SegmentSource`] whose reads stay pending until the test releases them, standing in for a
+/// slow remote store. Clones share the same reads.
+#[derive(Clone, Debug, Default)]
+pub struct HeldSegmentSource {
+    reads: Arc<Mutex<HeldReads>>,
+}
+
+#[derive(Debug, Default)]
+struct HeldReads {
+    requested: usize,
+    /// The reads requested and not yet released.
+    held: Vec<(SegmentId, oneshot::Sender<()>)>,
+    /// The segments whose read has completed in the future that requested it, in that order.
+    delivered: Vec<u32>,
+    /// Set by [`HeldSegmentSource::release_all`]: later reads complete as soon as they are polled.
+    released: bool,
+}
+
+impl HeldSegmentSource {
+    /// The number of reads requested so far.
+    pub fn requested(&self) -> usize {
+        self.reads.lock().requested
+    }
+
+    /// The number of reads requested and not yet released.
+    pub fn held(&self) -> usize {
+        self.reads.lock().held.len()
+    }
+
+    /// The segments whose read has completed in the future that requested it, sorted. A split
+    /// polls that future only while it may decode, so these are the splits that went on to
+    /// decode.
+    pub fn delivered(&self) -> Vec<u32> {
+        let mut delivered = self.reads.lock().delivered.clone();
+        delivered.sort_unstable();
+        delivered
+    }
+
+    /// Completes the held read of `segment`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no read of `segment` is held.
+    pub fn release(&self, segment: u32) {
+        let release = {
+            let mut reads = self.reads.lock();
+            let position = reads
+                .held
+                .iter()
+                .position(|(id, _)| **id == segment)
+                .unwrap_or_else(|| panic!("no read of segment {segment} is held"));
+            reads.held.swap_remove(position).1
+        };
+        // A read whose future was dropped has no one to tell.
+        release.send(()).ok();
+    }
+
+    /// Completes every held read, and every later read without holding it.
+    pub fn release_all(&self) {
+        let held = {
+            let mut reads = self.reads.lock();
+            reads.released = true;
+            std::mem::take(&mut reads.held)
+        };
+        for (_, release) in held {
+            release.send(()).ok();
+        }
+    }
+}
+
+impl SegmentSource for HeldSegmentSource {
+    fn request(&self, id: SegmentId) -> SegmentFuture {
+        let (release, released) = oneshot::channel();
+        {
+            let mut reads = self.reads.lock();
+            reads.requested += 1;
+            if reads.released {
+                release.send(()).ok();
+            } else {
+                reads.held.push((id, release));
+            }
+        }
+        let reads = Arc::clone(&self.reads);
+        async move {
+            released
+                .await
+                .map_err(|_| vortex_err!("the held read of segment {id} was dropped"))?;
+            reads.lock().delivered.push(*id);
+            Ok(BufferHandle::new_host(ByteBuffer::empty()))
+        }
+        .boxed()
+    }
+}
+
 /// A configurable [`LayoutReader`] test double producing `base + row` for every selected row.
 ///
 /// `split_size` controls the split layout (`None` is a single split), `keep_row` filters rows, and
 /// the `fail_*` flags inject filter/projection errors. Every projection records its mask's
 /// true-count into `projection_masks`, letting tests assert that a limit is applied before
-/// projection, and every filter evaluation records its expression into `filter_exprs`.
+/// projection, and every filter evaluation records its expression into `filter_exprs`. With
+/// `held_reads`, every projection first reads the segment numbered by its first row.
 #[derive(Debug)]
 pub struct TestLayoutReader {
     name: Arc<str>,
@@ -129,6 +232,7 @@ pub struct TestLayoutReader {
     projection_masks: Option<Arc<Mutex<Vec<usize>>>>,
     filter_exprs: Option<Arc<Mutex<Vec<BoundExpression>>>>,
     split_probe: Option<Arc<SplitProbe>>,
+    held_reads: Option<HeldSegmentSource>,
 }
 
 impl TestLayoutReader {
@@ -146,6 +250,7 @@ impl TestLayoutReader {
             projection_masks: None,
             filter_exprs: None,
             split_probe: None,
+            held_reads: None,
         }
     }
 
@@ -198,6 +303,13 @@ impl TestLayoutReader {
 
     pub fn with_projection_error(mut self) -> Self {
         self.fail_projection = true;
+        self
+    }
+
+    /// Make every projection read the segment numbered by its first row from `source`, through
+    /// a [`WaitMarkedSegmentSource`] as a file's readers do, before it produces its rows.
+    pub fn with_held_reads(mut self, source: HeldSegmentSource) -> Self {
+        self.held_reads = Some(source);
         self
     }
 }
@@ -287,8 +399,23 @@ impl LayoutReader for TestLayoutReader {
         if let Some(probe) = &split_probe {
             probe.register();
         }
+        // Like a file's readers, request the segment when the split is built.
+        let read = self
+            .held_reads
+            .as_ref()
+            .map(|source| {
+                let segment = u32::try_from(row_range.start)
+                    .map_err(|_| vortex_err!("row_range.start must fit in u32"))?;
+                VortexResult::Ok(
+                    WaitMarkedSegmentSource::new(source.clone()).request(SegmentId::from(segment)),
+                )
+            })
+            .transpose()?;
 
         Ok(Box::pin(async move {
+            if let Some(read) = read {
+                read.await?;
+            }
             let mask = mask.await;
             if let Some(probe) = &split_probe {
                 // A registered read stays outstanding for at least one turn of the runtime, as
@@ -360,4 +487,27 @@ pub fn drain_runtime(runtime: &SingleThreadRuntime) {
     for _ in 0..4 {
         runtime.block_on(yield_once());
     }
+}
+
+/// Run the spawned scan tasks for a fixed number of turns of the runtime, each of which runs
+/// the tasks that are ready, so that a caller can assert what the tasks did not go on to do.
+pub fn settle_spawned_tasks(runtime: &SingleThreadRuntime) {
+    for _ in 0..16 {
+        runtime.block_on(yield_once());
+    }
+}
+
+/// Run the spawned scan tasks until `done` holds, then let them settle.
+///
+/// # Panics
+///
+/// Panics if `done` does not hold within a bounded number of turns.
+pub fn run_spawned_tasks_until(runtime: &SingleThreadRuntime, what: &str, done: impl Fn() -> bool) {
+    let mut turns = 0;
+    while !done() {
+        assert!(turns < 1_000, "the scan tasks never reached: {what}");
+        runtime.block_on(yield_once());
+        turns += 1;
+    }
+    settle_spawned_tasks(runtime);
 }
