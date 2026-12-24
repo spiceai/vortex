@@ -562,4 +562,187 @@ mod tests {
             "the second queued split must be woken for the remaining permit"
         );
     }
+
+    /// Counts the wake-ups of one task.
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl WakeCount {
+        fn new() -> (Arc<Self>, Waker) {
+            let count = Arc::new(Self::default());
+            let waker = Arc::clone(&count).into();
+            (count, waker)
+        }
+
+        fn wakes(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Takes the only permit of `gate` with a split that finishes at once.
+    fn take_only_permit(gate: &Arc<SplitGate>) -> DecodePermit {
+        GatedSplit::new(async {}, Arc::clone(gate))
+            .now_or_never()
+            .and_then(|((), permit)| permit)
+            .expect("the gate's only permit must be free")
+    }
+
+    /// A queued split that was woken for a free permit and is then dropped passes the wake-up
+    /// on, or the split queued behind it would never learn of the permit.
+    #[test]
+    fn a_dropped_queued_split_passes_its_wake_up_on() {
+        let gate = SplitGate::new(1);
+        let permit = take_only_permit(&gate);
+        let (front_wakes, front_waker) = WakeCount::new();
+        let (next_wakes, next_waker) = WakeCount::new();
+
+        let mut front = Box::pin(GatedSplit::new(async {}, Arc::clone(&gate)));
+        let mut next = Box::pin(GatedSplit::new(async {}, Arc::clone(&gate)));
+        assert!(
+            front
+                .as_mut()
+                .poll(&mut Context::from_waker(&front_waker))
+                .is_pending()
+        );
+        assert!(
+            next.as_mut()
+                .poll(&mut Context::from_waker(&next_waker))
+                .is_pending()
+        );
+
+        drop(permit);
+        assert_eq!(front_wakes.wakes(), 1, "a freed permit wakes the front");
+        assert_eq!(next_wakes.wakes(), 0);
+
+        drop(front);
+        assert_eq!(
+            next_wakes.wakes(),
+            1,
+            "the dropped split's wake-up must go to the split queued behind it"
+        );
+        assert!(
+            next.as_mut()
+                .poll(&mut Context::from_waker(&next_waker))
+                .is_ready()
+        );
+    }
+
+    /// A queued split that is polled again with another waker is woken through that one.
+    #[test]
+    fn a_queued_split_is_woken_through_its_latest_waker() {
+        let gate = SplitGate::new(1);
+        let permit = take_only_permit(&gate);
+        let (first_wakes, first_waker) = WakeCount::new();
+        let (latest_wakes, latest_waker) = WakeCount::new();
+
+        let mut queued = Box::pin(GatedSplit::new(async {}, Arc::clone(&gate)));
+        assert!(
+            queued
+                .as_mut()
+                .poll(&mut Context::from_waker(&first_waker))
+                .is_pending()
+        );
+        assert!(
+            queued
+                .as_mut()
+                .poll(&mut Context::from_waker(&latest_waker))
+                .is_pending()
+        );
+
+        drop(permit);
+        assert_eq!(latest_wakes.wakes(), 1);
+        assert_eq!(first_wakes.wakes(), 0);
+    }
+
+    /// A marked wait polled outside any split belongs to no split, also on a thread that has
+    /// just polled one.
+    #[tokio::test]
+    async fn a_marked_wait_polled_outside_a_split_counts_for_no_split() {
+        let gate = SplitGate::new(1);
+        let (_never_sent, unmarked) = oneshot::channel::<()>();
+        let mut split = Box::pin(GatedSplit::new(unmarked, Arc::clone(&gate)));
+        assert!(futures::poll!(split.as_mut()).is_pending());
+
+        let mut outside = Box::pin(mark_pending_wait(futures::future::pending::<()>()));
+        assert!(futures::poll!(outside.as_mut()).is_pending());
+
+        assert!(futures::poll!(split.as_mut()).is_pending());
+        let mut other = Box::pin(GatedSplit::new(async { 2 }, gate));
+        assert!(
+            futures::poll!(other.as_mut()).is_pending(),
+            "a split that waits on no marked read must keep its permit"
+        );
+    }
+
+    /// A marked wait that is dropped before it completes no longer counts as a wait: the split
+    /// keeps its permit when it then waits on something else.
+    #[tokio::test]
+    async fn a_split_whose_marked_wait_was_dropped_keeps_its_permit() {
+        let gate = SplitGate::new(1);
+        let (_never_sent, unmarked) = oneshot::channel::<()>();
+        let mut split = Box::pin(GatedSplit::new(
+            async move {
+                {
+                    let mut abandoned =
+                        Box::pin(mark_pending_wait(futures::future::pending::<()>()));
+                    assert!(futures::poll!(abandoned.as_mut()).is_pending());
+                }
+                unmarked.await.ok();
+            },
+            Arc::clone(&gate),
+        ));
+        assert!(futures::poll!(split.as_mut()).is_pending());
+
+        let mut other = Box::pin(GatedSplit::new(async { 2 }, gate));
+        assert!(
+            futures::poll!(other.as_mut()).is_pending(),
+            "a split whose marked wait was dropped must keep its permit"
+        );
+    }
+
+    /// A wait on a shared read ends when the read completes, whichever split's poll completes
+    /// it: the split that started it keeps its permit when it next waits on something else.
+    #[tokio::test]
+    async fn a_shared_read_another_split_completed_no_longer_counts_as_a_wait() {
+        let gate = SplitGate::new(1);
+        let (release_read, read) = oneshot::channel::<()>();
+        let (_never_sent, unmarked) = oneshot::channel::<()>();
+        // Only the shared read is marked, as in a reader that does not mark each consumer.
+        let shared = async move {
+            mark_pending_wait(read).await.ok();
+        }
+        .boxed()
+        .shared();
+
+        let read_by_starter = shared.clone();
+        let mut starter = Box::pin(GatedSplit::new(
+            async move {
+                read_by_starter.await;
+                unmarked.await.ok();
+            },
+            Arc::clone(&gate),
+        ));
+        assert!(futures::poll!(starter.as_mut()).is_pending());
+
+        release_read.send(()).ok();
+        let ((), permit) = GatedSplit::new(shared, Arc::clone(&gate)).await;
+        drop(permit);
+
+        assert!(futures::poll!(starter.as_mut()).is_pending());
+        let mut other = Box::pin(GatedSplit::new(async { 3 }, gate));
+        assert!(
+            futures::poll!(other.as_mut()).is_pending(),
+            "the split that started a read another split completed must keep its permit"
+        );
+    }
 }

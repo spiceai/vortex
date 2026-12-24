@@ -241,10 +241,15 @@ impl LayoutReader for FlatReader {
 
 #[cfg(test)]
 mod test {
+    use std::ops::Range;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use futures::FutureExt;
+    use futures::channel::oneshot;
+    use futures::future::BoxFuture;
+    use futures::future::Shared;
     use rstest::rstest;
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
@@ -278,10 +283,13 @@ mod test {
     use crate::LayoutReaderRef;
     use crate::LayoutStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::scan::split_gate::GatedSplit;
+    use crate::scan::split_gate::SplitGate;
     use crate::segments::SegmentFuture;
     use crate::segments::SegmentId;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
+    use crate::segments::WaitMarkedSegmentSource;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
     use crate::test::new_session;
@@ -333,6 +341,108 @@ mod test {
             .await?;
 
         layout.new_reader("".into(), source, session, &Default::default())
+    }
+
+    /// Holds every segment read until the test releases them, standing in for a remote store.
+    struct HeldSegments {
+        inner: TestSegments,
+        released: Shared<oneshot::Receiver<()>>,
+    }
+
+    impl SegmentSource for HeldSegments {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            let released = self.released.clone();
+            let read = self.inner.request(id);
+            async move {
+                released
+                    .await
+                    .map_err(|_| vortex_err!("the held read was never released"))?;
+                read.await
+            }
+            .boxed()
+        }
+    }
+
+    /// A reader of `array` over a wait-marked source, as an opened file has, whose reads stay
+    /// pending until the returned sender fires.
+    async fn held_flat_reader(
+        session: &VortexSession,
+        array: ArrayRef,
+    ) -> VortexResult<(LayoutReaderRef, oneshot::Sender<()>)> {
+        let segments = TestSegments::default();
+        let (release, released) = oneshot::channel();
+        let source: Arc<dyn SegmentSource> = Arc::new(WaitMarkedSegmentSource::new(HeldSegments {
+            inner: segments.clone(),
+            released: released.shared(),
+        }));
+
+        let (ptr, eof) = SequenceId::root().split();
+        let layout = FlatLayoutStrategy::default()
+            .write_stream(
+                ArrayContext::empty().into(),
+                Arc::new(segments),
+                array.to_array_stream().sequenced(ptr),
+                eof,
+                session,
+            )
+            .await?;
+
+        let reader = layout.new_reader("".into(), source, session, &Default::default())?;
+        Ok((reader, release))
+    }
+
+    /// Two splits that wait on the segment of one flat array each give their decode permit
+    /// away, in a filter and in a projection alike, so that a third split can run meanwhile.
+    #[rstest]
+    #[case::projection(false)]
+    #[case::filter(true)]
+    fn splits_pending_on_one_flat_array_each_lend_their_decode_permit(
+        #[case] filter: bool,
+    ) -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            let (reader, release) =
+                held_flat_reader(&session, buffer![10, 20, 30, 40].into_array()).await?;
+            let read = |rows: Range<u64>| -> VortexResult<BoxFuture<'static, VortexResult<()>>> {
+                let mask = MaskFuture::new_true(usize::try_from(rows.end - rows.start)?);
+                Ok(if filter {
+                    let expr = gt(root(), lit(15)).bind(reader.dtype())?;
+                    reader
+                        .filter_evaluation(&rows, &expr, mask)?
+                        .map(|mask| mask.map(drop))
+                        .boxed()
+                } else {
+                    let expr = root().bind(reader.dtype())?;
+                    reader
+                        .projection_evaluation(&rows, &expr, mask)?
+                        .map(|array| array.map(drop))
+                        .boxed()
+                })
+            };
+
+            let gate = SplitGate::new(1);
+            let mut first = Box::pin(GatedSplit::new(read(0..2)?, Arc::clone(&gate)));
+            let mut second = Box::pin(GatedSplit::new(read(2..4)?, Arc::clone(&gate)));
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(futures::poll!(second.as_mut()).is_pending());
+
+            let third = GatedSplit::new(async {}, Arc::clone(&gate)).now_or_never();
+            assert!(
+                third.is_some(),
+                "both splits waiting on the array must have lent the permit"
+            );
+            drop(third);
+
+            release
+                .send(())
+                .map_err(|()| vortex_err!("the held reads were dropped"))?;
+            for split in [first, second] {
+                let (rows, permit) = split.await;
+                rows?;
+                drop(permit);
+            }
+            Ok(())
+        })
     }
 
     #[test]
