@@ -10,6 +10,7 @@ use vortex_error::VortexExpect;
 
 use crate::compressor::ROOT_SCHEME_ID;
 use crate::compressor::plan::PlanState;
+use crate::compressor::reuse::NodeRecorder;
 use crate::scheme::SchemeId;
 use crate::stats::GenerateStatsOptions;
 
@@ -43,6 +44,10 @@ pub struct CompressorContext {
 
     /// The plan this compression records its decisions into or replays them from.
     plan: Option<Arc<PlanState>>,
+
+    /// The node of a stateful compressor's learned decision tree this position records into
+    /// and replays from.
+    node: Option<Arc<NodeRecorder>>,
 }
 
 impl CompressorContext {
@@ -56,6 +61,7 @@ impl CompressorContext {
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
             plan: None,
+            node: None,
         }
     }
 }
@@ -122,9 +128,33 @@ impl CompressorContext {
     }
 
     /// Returns a context marked as sample compression.
+    ///
+    /// A sample's decisions are not the array's, so a sample neither records into nor replays
+    /// from a stateful compressor's decision tree.
     pub(crate) fn with_sampling(mut self) -> Self {
         self.is_sample = true;
+        self.node = None;
         self
+    }
+
+    /// Returns a context that records into, and replays from, `node`.
+    pub(crate) fn with_node(mut self, node: Option<Arc<NodeRecorder>>) -> Self {
+        self.node = node;
+        self
+    }
+
+    /// The decision-tree node of this position, outside of sampling.
+    pub(crate) fn node(&self) -> Option<&Arc<NodeRecorder>> {
+        if self.is_sample {
+            return None;
+        }
+        self.node.as_ref()
+    }
+
+    /// A fresh root context for the `index`-th structural child (a struct field, list elements,
+    /// extension storage) of this position, keeping this position's decision-tree branch.
+    pub(crate) fn structural_child(&self, index: usize) -> Self {
+        Self::new().with_node(self.node().map(|node| node.child(ROOT_SCHEME_ID, index)))
     }
 
     /// Descends one level in the cascade, recording the current scheme and which child is
@@ -138,6 +168,7 @@ impl CompressorContext {
             .checked_sub(1)
             .vortex_expect("cannot descend: cascade depth exhausted");
         self.cascade_history.push((id, child_index));
+        self.node = self.node().map(|node| node.child(id, child_index));
         self
     }
 }

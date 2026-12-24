@@ -69,6 +69,12 @@ pub mod stats;
 
 mod compressor;
 pub use compressor::CascadingCompressor;
+pub use compressor::CompressionUpdate;
+pub use compressor::CompressorSnapshot;
+pub use compressor::PlanReuseOptions;
+pub use compressor::RunChoice;
+pub use compressor::RunCompressor;
+pub use compressor::StatefulCompressor;
 pub use compressor::plan::CompressionPlan;
 
 mod trace;

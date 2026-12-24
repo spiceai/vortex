@@ -62,7 +62,7 @@ jobs:
     runs-on: runs-on=${{ github.run_id }}/region=us-east-1/runner=gpu/extras=s3-cache/tag=cuda-build
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             with:
               sccache: s3
           - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -100,7 +100,7 @@ jobs:
     runs-on: runs-on=${{ github.run_id }}/region=us-east-1/runner=gpu/extras=s3-cache/tag=cuda-tests
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             with:
               sccache: s3
           - name: Display NVIDIA SMI details
@@ -172,7 +172,7 @@ jobs:
             runner_flags: "--tool initcheck --error-exitcode 1"
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             with:
               sccache: s3
           - name: Display NVIDIA SMI details
@@ -202,7 +202,7 @@ jobs:
     runs-on: runs-on=${{ github.run_id }}/region=us-east-1/runner=gpu/extras=s3-cache/tag=cuda-test-cudf
     steps:
       - parallel:
-          - uses: runs-on/action@v2
+          - uses: runs-on/action@4a3bfc79f21a9b97e972e2ba75a2b0b1e9688670  # v2.7.1
             with:
               sccache: s3
           - name: Display NVIDIA SMI details

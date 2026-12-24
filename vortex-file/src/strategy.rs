@@ -7,7 +7,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use vortex_array::dtype::FieldPath;
+use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
+use vortex_btrblocks::PlanReuseOptions;
 use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::schemes::integer::IntDictScheme;
 use vortex_edition::ComponentKind;
@@ -75,6 +77,8 @@ pub struct WriteStrategyBuilder {
     field_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
     probe_compressor: Option<Arc<dyn CompressorPlugin>>,
+    /// How each column reuses earlier chunks' scheme decisions, or `None` to search every chunk.
+    plan_reuse: Option<PlanReuseOptions>,
     /// Whether to write list fields using [`ListLayoutStrategy`].
     ///
     /// [`ListLayoutStrategy`]: vortex_layout::layouts::list::writer::ListLayoutStrategy
@@ -108,6 +112,7 @@ impl WriteStrategyBuilder {
             field_writers: HashMap::new(),
             flat_strategy: None,
             probe_compressor: None,
+            plan_reuse: Some(PlanReuseOptions::default()),
             use_list_layout: session
                 .enabled_component_ids(ComponentKind::Layout)
                 .contains(&List.id()),
@@ -196,6 +201,18 @@ impl WriteStrategyBuilder {
 
     /// Builds the canonical [`LayoutStrategy`] implementation, with the configured overrides
     /// applied.
+    /// Configure how the chunks of each column reuse earlier compression decisions.
+    ///
+    /// By default each column uses [`PlanReuseOptions::default`]: a chunk replays the schemes
+    /// that won on earlier chunks of its column while their compression ratio holds, and searches
+    /// afresh when it drifts or after a run of replays. The output is deterministic. Pass `None`
+    /// to select schemes independently for each chunk (for both BtrBlocks and opaque compressor
+    /// plugins).
+    pub fn with_plan_reuse(mut self, options: Option<PlanReuseOptions>) -> Self {
+        self.plan_reuse = options;
+        self
+    }
+
     pub fn build(self) -> Arc<dyn LayoutStrategy> {
         let flat: Arc<dyn LayoutStrategy> = if let Some(flat) = self.flat_strategy {
             flat
@@ -214,24 +231,27 @@ impl WriteStrategyBuilder {
         // Exclude IntDictScheme from the data compressor because DictStrategy (step 3) already
         // dictionary-encodes columns. Allowing IntDictScheme here would redundantly
         // dictionary-encode the integer codes produced by that earlier step.
+        let plan_reuse = self.plan_reuse;
+        let stateful = plan_reuse.is_some();
         let data_compressor: Arc<dyn CompressorPlugin> = match &compressor {
-            CompressorConfig::BtrBlocks(builder) => Arc::new(
+            CompressorConfig::BtrBlocks(builder) => Arc::new(with_plan_reuse(
                 builder
                     .clone()
                     .exclude_schemes([IntDictScheme.id()])
                     .build(),
-            ),
+                plan_reuse,
+            )),
             CompressorConfig::Opaque(compressor) => Arc::clone(compressor),
         };
         // Choose encodings once per row block when a block is split into smaller data blocks
         // (see `with_data_block_max_bytes`); without a maximum no block is split.
-        let compressing = CompressingStrategy::new(buffered, data_compressor).with_group_rows(
-            if self.data_block_max_bytes.is_some() {
+        let compressing = CompressingStrategy::new(buffered, data_compressor)
+            .with_group_rows(if self.data_block_max_bytes.is_some() {
                 self.row_block_size
             } else {
                 0
-            },
-        );
+            })
+            .with_stateful(stateful);
 
         // 4. prior to compression, coalesce up to a minimum size
         let coalescing = RepartitionStrategy::new(
@@ -252,11 +272,17 @@ impl WriteStrategyBuilder {
         .with_block_size_maximum(self.data_block_max_bytes);
 
         // 2.1. | 3.1. compress stats tables and dict values.
-        let stats_compressor: Arc<dyn CompressorPlugin> = match compressor {
-            CompressorConfig::BtrBlocks(builder) => Arc::new(builder.build()),
-            CompressorConfig::Opaque(compressor) => compressor,
+        let (stats_compressor, run_compressor): (Arc<dyn CompressorPlugin>, _) = match compressor {
+            CompressorConfig::BtrBlocks(builder) => {
+                let compressor = with_plan_reuse(builder.build(), plan_reuse);
+                let run_compressor = compressor.run_compressor();
+                (Arc::new(compressor), run_compressor)
+            }
+            CompressorConfig::Opaque(compressor) => (compressor, None),
         };
-        let compress_then_flat = CompressingStrategy::new(flat, Arc::clone(&stats_compressor));
+        let compress_then_flat =
+            CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&stats_compressor))
+                .with_stateful(stateful);
 
         // 3. apply dict encoding or fallback
         let probe_compressor = if let Some(probe_compressor) = self.probe_compressor {
@@ -264,16 +290,27 @@ impl WriteStrategyBuilder {
         } else {
             Arc::clone(&stats_compressor)
         };
-        let dict = DictStrategy::new(
-            coalescing.clone(),
-            compress_then_flat.clone(),
-            coalescing,
-            DictLayoutOptions {
-                probe_len: self.row_block_size,
-                ..Default::default()
-            },
-            probe_compressor,
-        );
+        let dict_options = DictLayoutOptions {
+            probe_len: self.row_block_size,
+            ..Default::default()
+        };
+        let dict = match run_compressor {
+            Some(run_compressor) => DictStrategy::new(
+                coalescing.clone(),
+                flat,
+                coalescing,
+                dict_options,
+                probe_compressor,
+            )
+            .with_run_compressor(run_compressor),
+            None => DictStrategy::new(
+                coalescing.clone(),
+                compress_then_flat.clone(),
+                coalescing,
+                dict_options,
+                probe_compressor,
+            ),
+        };
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
 
@@ -335,4 +372,12 @@ impl WriteStrategyBuilder {
 
         Arc::new(table_strategy)
     }
+}
+
+/// `compressor` with `plan_reuse` applied to the cascading compressor it wraps.
+fn with_plan_reuse(
+    compressor: BtrBlocksCompressor,
+    plan_reuse: Option<PlanReuseOptions>,
+) -> BtrBlocksCompressor {
+    BtrBlocksCompressor(compressor.0.with_plan_reuse(plan_reuse))
 }

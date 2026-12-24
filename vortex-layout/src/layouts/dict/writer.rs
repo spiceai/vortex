@@ -35,6 +35,7 @@ use vortex_array::builders::dict::dict_encoder_in;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_btrblocks::RunCompressor;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -49,6 +50,8 @@ use crate::OwnedLayoutChildren;
 use crate::layouts::chunked::ChunkedLayout;
 use crate::layouts::compressed::CompressorPlugin;
 use crate::layouts::dict::DictLayout;
+use crate::layouts::dict::runs::RunChoices;
+use crate::layouts::dict::runs::RunValues;
 use crate::segments::SegmentSinkRef;
 use crate::sequence::SendableSequentialStream;
 use crate::sequence::SequenceId;
@@ -124,6 +127,7 @@ pub struct DictStrategy {
     fallback: Arc<dyn LayoutStrategy>,
     options: DictLayoutOptions,
     probe_compressor: Arc<dyn CompressorPlugin>,
+    run_compressor: Option<RunCompressor>,
 }
 
 impl DictStrategy {
@@ -140,7 +144,16 @@ impl DictStrategy {
             fallback: Arc::new(fallback),
             options,
             probe_compressor,
+            run_compressor: None,
         }
+    }
+
+    /// Compresses the values of each dictionary with `compressor`, which shares the choice of a
+    /// scheme between a column's dictionaries. The values strategy then gets them compressed, so
+    /// it should not compress them itself.
+    pub fn with_run_compressor(mut self, compressor: RunCompressor) -> Self {
+        self.run_compressor = Some(compressor);
+        self
     }
 }
 
@@ -198,6 +211,19 @@ impl LayoutStrategy for DictStrategy {
 
         // Wrap up the dict stream to yield pairs of (codes_stream, values_future).
         // Each of these pairs becomes a child dict layout.
+        let mut run_choices = self
+            .run_compressor
+            .clone()
+            .map(|compressor| RunChoices::new(compressor, session.clone()));
+        let dict_stream = dict_stream
+            .map(move |chunk| match (chunk?, &mut run_choices) {
+                (DictionaryChunk::Values((id, RunValues::Ready(Ok(values)))), Some(choices)) => {
+                    let values = choices.next_run(values);
+                    Ok(DictionaryChunk::Values((id, values)))
+                }
+                (chunk, _) => Ok(chunk),
+            })
+            .boxed();
         let runs = DictionaryTransformer::new(dict_stream);
 
         let handle = session.handle();
@@ -221,6 +247,11 @@ impl LayoutStrategy for DictStrategy {
                     ).await
                 });
 
+                let session2 = session.clone();
+                let values_fut = async move {
+                    let (id, values) = values_fut.await?;
+                    Ok((id, values.compress(&session2).await?))
+                };
                 let values = Arc::clone(&self.values);
                 let values_eof = eof.split_off();
                 let ctx2 = ctx.clone();
@@ -273,7 +304,7 @@ enum DictionaryChunk {
         codes: ArrayRef,
         codes_ptype: PType,
     },
-    Values((SequenceId, ArrayRef)),
+    Values((SequenceId, RunValues)),
 }
 
 type DictionaryStream = BoxStream<'static, VortexResult<DictionaryChunk>>;
@@ -399,7 +430,7 @@ impl DictChunkLabeler {
     }
 
     fn values(&mut self, chunk: ArrayRef) -> DictionaryChunk {
-        DictionaryChunk::Values((self.sequence_pointer.advance(), chunk))
+        DictionaryChunk::Values((self.sequence_pointer.advance(), RunValues::Ready(Ok(chunk))))
     }
 }
 
@@ -408,7 +439,7 @@ type SequencedChunk = VortexResult<(SequenceId, ArrayRef)>;
 struct DictionaryTransformer {
     input: DictionaryStream,
     active_codes_tx: Option<Sender<SequencedChunk>>,
-    active_values_tx: Option<oneshot::Sender<SequencedChunk>>,
+    active_values_tx: Option<oneshot::Sender<VortexResult<(SequenceId, RunValues)>>>,
     pending_send: Option<BoxFuture<'static, Result<(), SendError<SequencedChunk>>>>,
 }
 
@@ -424,7 +455,10 @@ impl DictionaryTransformer {
 }
 
 impl Stream for DictionaryTransformer {
-    type Item = (SendableSequentialStream, BoxFuture<'static, SequencedChunk>);
+    type Item = (
+        SendableSequentialStream,
+        BoxFuture<'static, VortexResult<(SequenceId, RunValues)>>,
+    );
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         loop {
@@ -599,12 +633,17 @@ fn remainder(array: &ArrayRef, encoded_len: usize) -> VortexResult<Option<ArrayR
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::sync::LazyLock;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
+    use async_trait::async_trait;
     use futures::StreamExt;
+    use futures::future::ready;
+    use parking_lot::Mutex;
     use rstest::rstest;
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
@@ -623,24 +662,33 @@ mod tests {
     use vortex_array::dtype::PType;
     use vortex_array::expr::root;
     use vortex_array::session::ArraySession;
+    use vortex_btrblocks::BtrBlocksCompressorBuilder;
+    use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_session::VortexSession;
 
     use super::DictChunkLabeler;
+    use super::DictLayoutConstraints;
     use super::DictLayoutOptions;
     use super::DictStrategy;
     use super::DictStreamState;
     use super::DictionaryChunk;
     use super::DictionaryTransformer;
     use super::dict_encode_stream;
+    use crate::LayoutRef;
     use crate::LayoutStrategy;
+    use crate::LayoutWriterContext;
     use crate::layouts::chunked::writer::ChunkedLayoutStrategy;
     use crate::layouts::dict::Dict;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::segments::SegmentSinkRef;
     use crate::segments::TestSegments;
+    use crate::sequence::SendableSequentialStream;
     use crate::sequence::SequenceId;
+    use crate::sequence::SequencePointer;
     use crate::sequence::SequentialStream;
     use crate::sequence::SequentialStreamAdapter;
     use crate::sequence::SequentialStreamExt;
@@ -788,8 +836,8 @@ mod tests {
             .iter()
             .chain(&drained)
             .filter_map(|chunk| match chunk {
-                DictionaryChunk::Values((_, values)) => Some(values),
-                DictionaryChunk::Codes { .. } => None,
+                DictionaryChunk::Values((_, super::RunValues::Ready(Ok(values)))) => Some(values),
+                _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(dictionaries.len(), 3);
@@ -875,6 +923,148 @@ mod tests {
             PROBE_LEN.min(nchunks * chunk_len)
         );
         assert_arrays_eq!(actual, values, &mut SESSION.create_execution_ctx());
+        Ok(())
+    }
+
+    /// The runs whose values strategy has started, and those that have not read their values.
+    #[derive(Default)]
+    struct Runs {
+        started: AtomicUsize,
+        unread: Mutex<BTreeSet<Arc<SequenceId>>>,
+    }
+
+    impl Runs {
+        const COUNT: usize = 20;
+
+        async fn until(&self, condition: impl Fn(&Self) -> bool) {
+            while !condition(self) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    /// Reads the codes of a run once the strategy for its values has started.
+    struct CodesAfterValuesStart(Arc<Runs>, AtomicUsize);
+
+    #[async_trait]
+    impl LayoutStrategy for CodesAfterValuesStart {
+        async fn write_stream(
+            &self,
+            ctx: LayoutWriterContext,
+            segment_sink: SegmentSinkRef,
+            stream: SendableSequentialStream,
+            eof: SequencePointer,
+            session: &VortexSession,
+        ) -> VortexResult<LayoutRef> {
+            let run = self.1.fetch_add(1, Ordering::Relaxed);
+            self.0
+                .until(|runs| runs.started.load(Ordering::Relaxed) > run)
+                .await;
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())
+                .write_stream(ctx, segment_sink, stream, eof, session)
+                .await
+        }
+    }
+
+    /// Reads the values once all runs have started, those of the last run first.
+    struct LastValuesFirst(Arc<Runs>);
+
+    #[async_trait]
+    impl LayoutStrategy for LastValuesFirst {
+        async fn write_stream(
+            &self,
+            ctx: LayoutWriterContext,
+            segment_sink: SegmentSinkRef,
+            mut stream: SendableSequentialStream,
+            mut eof: SequencePointer,
+            session: &VortexSession,
+        ) -> VortexResult<LayoutRef> {
+            let run = Arc::new(eof.advance());
+            self.0.unread.lock().insert(Arc::clone(&run));
+            self.0.started.fetch_add(1, Ordering::Relaxed);
+            self.0
+                .until(|runs| {
+                    runs.started.load(Ordering::Relaxed) == Runs::COUNT
+                        && runs.unread.lock().last() == Some(&run)
+                })
+                .await;
+            let dtype = stream.dtype().clone();
+            let values = stream.next().await.vortex_expect("one chunk of values");
+            self.0.unread.lock().remove(&run);
+            drop(run);
+            let stream = futures::stream::once(ready(values));
+            let stream = SequentialStreamAdapter::new(dtype, stream).sendable();
+            FlatLayoutStrategy::default()
+                .write_stream(ctx, segment_sink, stream, eof, session)
+                .await
+        }
+    }
+
+    /// Runs that share a choice do not wait for each other: the strategy for a run's values may
+    /// start before that run is complete, and may read the runs in any order, on any number of
+    /// threads.
+    #[rstest]
+    #[case::one_thread(tokio::runtime::Builder::new_current_thread())]
+    #[case::many_threads(tokio::runtime::Builder::new_multi_thread())]
+    fn runs_do_not_wait_for_a_strategy(
+        #[case] mut runtime: tokio::runtime::Builder,
+        #[values(false, true)] share_choices: bool,
+    ) -> VortexResult<()> {
+        let compressor = BtrBlocksCompressorBuilder::from_session(&new_session())
+            .unrestricted()
+            .build()
+            .run_compressor()
+            .vortex_expect("plan reuse is on by default");
+        let first_run = PrimitiveArray::from_iter(0..100_u64).into_array();
+        let (_, choice) =
+            compressor.compress(&first_run, None, &mut SESSION.create_execution_ctx())?;
+        assert!(choice.is_some(), "the first run has no choice to share");
+        let probe = |chunk: &ArrayRef, ctx: &mut ExecutionCtx| -> VortexResult<ArrayRef> {
+            let chunk = chunk.clone().execute::<Canonical>(ctx)?.into_array();
+            Ok(dict_encode(&chunk, ctx)?.into_array())
+        };
+        let runs = Arc::new(Runs::default());
+        let mut strategy = DictStrategy::new(
+            CodesAfterValuesStart(Arc::clone(&runs), AtomicUsize::new(0)),
+            LastValuesFirst(runs),
+            FlatLayoutStrategy::default(),
+            DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_len: 100,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Arc::new(probe),
+        );
+        if share_choices {
+            strategy = strategy.with_run_compressor(compressor);
+        }
+
+        // Two chunks make a run.
+        let (mut sequence_id, eof) = SequenceId::root().split();
+        let chunks: Vec<_> = (0..2 * Runs::COUNT as u64)
+            .map(|chunk| PrimitiveArray::from_iter(50 * chunk..50 * (chunk + 1)).into_array())
+            .map(|chunk| Ok((sequence_id.advance(), chunk)))
+            .collect();
+        drop(sequence_id);
+        let layout = runtime.enable_time().build()?.block_on(async move {
+            let session = new_session().with_tokio();
+            // The values of every run are a sequence.
+            vortex_sequence::initialize(&session);
+            let dtype = DType::Primitive(PType::U64, NonNullable);
+            let write = strategy.write_stream(
+                ArrayContext::empty().into(),
+                Arc::new(TestSegments::default()),
+                SequentialStreamAdapter::new(dtype, futures::stream::iter(chunks)).sendable(),
+                eof,
+                &session,
+            );
+            tokio::time::timeout(Duration::from_secs(20), write)
+                .await
+                .map_err(|_| vortex_err!("the write waits for itself"))?
+        })?;
+        assert_eq!(layout.nchildren(), Runs::COUNT);
         Ok(())
     }
 }

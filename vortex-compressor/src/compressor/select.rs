@@ -3,6 +3,7 @@
 
 //! Scheme selection: estimating each eligible scheme and choosing the winner.
 
+use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_error::VortexResult;
 
@@ -38,6 +39,30 @@ impl WinnerEstimate {
     }
 }
 
+/// The scheme [`CascadingCompressor::choose_best_scheme`] chose.
+pub(super) struct Winner {
+    /// The winning scheme.
+    pub(super) scheme: &'static dyn Scheme,
+    /// The estimate it won by.
+    pub(super) estimate: WinnerEstimate,
+    /// The input compressed with `scheme`, when estimating the scheme already produced it.
+    ///
+    /// Only set while compressing a sample: a sample is not sampled again, so its estimate
+    /// compresses all of it, exactly as compressing it with the winner would.
+    pub(super) compressed: Option<ArrayRef>,
+}
+
+impl Winner {
+    /// A winner whose input has yet to be compressed.
+    pub(super) fn new(scheme: &'static dyn Scheme, estimate: WinnerEstimate) -> Self {
+        Self {
+            scheme,
+            estimate,
+            compressed: None,
+        }
+    }
+}
+
 /// Returns `true` if `score` beats the current best estimate.
 fn is_better_score(
     score: EstimateScore,
@@ -47,8 +72,8 @@ fn is_better_score(
 }
 
 impl CascadingCompressor {
-    /// Calls [`expected_compression_ratio`] on each candidate and returns the winning scheme along
-    /// with its resolved winner estimate, or `None` if no scheme beats the canonical encoding.
+    /// Calls [`expected_compression_ratio`] on each candidate and returns the [`Winner`], or `None`
+    /// if no scheme beats the canonical encoding.
     ///
     /// Selection runs in two passes. Pass 1 evaluates every immediate
     /// [`CompressionEstimate::Verdict`] and tracks the running best. [`Scheme`]s returning
@@ -68,8 +93,9 @@ impl CascadingCompressor {
         data: &ArrayAndStats,
         compress_ctx: CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<Option<(&'static dyn Scheme, WinnerEstimate)>> {
+    ) -> VortexResult<Option<Winner>> {
         let mut best: Option<(&'static dyn Scheme, EstimateScore)> = None;
+        let mut best_compressed: Option<ArrayRef> = None;
         let mut deferred: Vec<(&'static dyn Scheme, DeferredEstimate)> = Vec::new();
 
         // Pass 1: evaluate every immediate verdict. Stash deferred work for pass 2.
@@ -79,7 +105,7 @@ impl CascadingCompressor {
                 match scheme.expected_compression_ratio(data, compress_ctx.clone(), exec_ctx) {
                     CompressionEstimate::Verdict(EstimateVerdict::Skip) => {}
                     CompressionEstimate::Verdict(EstimateVerdict::AlwaysUse) => {
-                        return Ok(Some((scheme, WinnerEstimate::AlwaysUse)));
+                        return Ok(Some(Winner::new(scheme, WinnerEstimate::AlwaysUse)));
                     }
                     CompressionEstimate::Verdict(EstimateVerdict::Ratio(ratio)) => {
                         let score = EstimateScore::FiniteCompression(ratio);
@@ -102,7 +128,7 @@ impl CascadingCompressor {
             let threshold: Option<EstimateScore> = best.map(|(_, score)| score);
             match deferred_estimate {
                 DeferredEstimate::Sample => {
-                    let score = estimate_compression_ratio_with_sampling(
+                    let (score, compressed) = estimate_compression_ratio_with_sampling(
                         self,
                         scheme,
                         data.array(),
@@ -112,19 +138,21 @@ impl CascadingCompressor {
 
                     if is_better_score(score, best.as_ref()) {
                         best = Some((scheme, score));
+                        best_compressed = compress_ctx.is_sample().then_some(compressed);
                     }
                 }
                 DeferredEstimate::Callback(callback) => {
                     match callback(self, data, threshold, compress_ctx.clone(), exec_ctx)? {
                         EstimateVerdict::Skip => {}
                         EstimateVerdict::AlwaysUse => {
-                            return Ok(Some((scheme, WinnerEstimate::AlwaysUse)));
+                            return Ok(Some(Winner::new(scheme, WinnerEstimate::AlwaysUse)));
                         }
                         EstimateVerdict::Ratio(ratio) => {
                             let score = EstimateScore::FiniteCompression(ratio);
 
                             if is_better_score(score, best.as_ref()) {
                                 best = Some((scheme, score));
+                                best_compressed = None;
                             }
                         }
                     }
@@ -132,7 +160,11 @@ impl CascadingCompressor {
             }
         }
 
-        Ok(best.map(|(scheme, score)| (scheme, WinnerEstimate::Score(score))))
+        Ok(best.map(|(scheme, score)| Winner {
+            scheme,
+            estimate: WinnerEstimate::Score(score),
+            compressed: best_compressed,
+        }))
     }
 
     // TODO(connor): Lots of room for optimization here.

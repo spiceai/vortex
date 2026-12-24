@@ -6,9 +6,19 @@
 mod cascade;
 mod constant;
 pub(crate) mod plan;
+pub(crate) mod reuse;
+mod runs;
 mod sample;
 mod select;
+mod stateful;
 mod structural;
+
+pub use reuse::PlanReuseOptions;
+pub use runs::RunChoice;
+pub use runs::RunCompressor;
+pub use stateful::CompressionUpdate;
+pub use stateful::CompressorSnapshot;
+pub use stateful::StatefulCompressor;
 
 use crate::builtins::IntDictScheme;
 use crate::scheme::ChildSelection;
@@ -47,6 +57,10 @@ pub struct CascadingCompressor {
     /// Descendant exclusion rules for the compressor's own cascading (e.g. excluding Dict from
     /// list offsets).
     root_exclusions: Vec<DescendantExclusion>,
+
+    /// How a [`StatefulCompressor`] made from this compressor reuses decisions across chunks,
+    /// or `None` when [`Self::stateful`] makes none.
+    plan_reuse: Option<PlanReuseOptions>,
 }
 
 impl CascadingCompressor {
@@ -64,7 +78,21 @@ impl CascadingCompressor {
         Self {
             schemes,
             root_exclusions,
+            plan_reuse: Some(PlanReuseOptions::default()),
         }
+    }
+
+    /// Configures how a [`StatefulCompressor`] made from this compressor reuses scheme decisions
+    /// across chunks. `None` disables reuse: [`Self::stateful`] then returns `None`, and every
+    /// chunk searches independently.
+    pub fn with_plan_reuse(mut self, options: Option<PlanReuseOptions>) -> Self {
+        self.plan_reuse = options;
+        self
+    }
+
+    /// The configured plan reuse, if enabled.
+    pub fn plan_reuse(&self) -> Option<PlanReuseOptions> {
+        self.plan_reuse
     }
 }
 

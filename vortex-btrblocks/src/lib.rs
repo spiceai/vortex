@@ -85,6 +85,12 @@ pub use session::CompressionSession;
 pub use session::CompressionSessionExt;
 pub use vortex_compressor::CascadingCompressor;
 pub use vortex_compressor::CompressionPlan;
+pub use vortex_compressor::CompressionUpdate;
+pub use vortex_compressor::CompressorSnapshot;
+pub use vortex_compressor::PlanReuseOptions;
+pub use vortex_compressor::RunChoice;
+pub use vortex_compressor::RunCompressor;
+pub use vortex_compressor::StatefulCompressor;
 pub use vortex_compressor::scheme::CompressorContext;
 pub use vortex_compressor::scheme::MAX_CASCADE;
 pub use vortex_compressor::scheme::Scheme;
@@ -101,5 +107,7 @@ pub use vortex_compressor::stats::StringStats;
 static SESSION: std::sync::LazyLock<vortex_session::VortexSession> =
     std::sync::LazyLock::new(vortex_session::VortexSession::empty);
 
+#[cfg(test)]
+mod plan_reuse_tests;
 #[cfg(test)]
 mod tests;

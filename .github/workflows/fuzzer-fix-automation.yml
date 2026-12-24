@@ -86,7 +86,7 @@ jobs:
           toolchain: ${{ env.NIGHTLY_TOOLCHAIN }}
 
       - name: Install llvm
-        uses: aminya/setup-cpp@v1
+        uses: aminya/setup-cpp@3006fc52cbd7f8c3cfe211a20e77b9c096d0a010  # v1.11.0
         with:
           compiler: llvm
 
