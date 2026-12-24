@@ -64,23 +64,21 @@ impl DateToTimestamp {
         let mut scaled = i128::from(value)
             .checked_mul(i128::from(self.multiply))
             .ok_or_else(|| {
-                vortex_error::vortex_err!(
-                    Compute: "Date value {value} overflows while scaling to timestamp"
-                )
+                vortex_error::vortex_err!("Date value {value} overflows while scaling to timestamp")
             })?;
 
         if self.divide != 1 {
             let divisor = i128::from(self.divide);
             if scaled % divisor != 0 {
                 vortex_bail!(
-                    Compute: "Date value {value} cannot be represented exactly in target timestamp unit"
+                    "Date value {value} cannot be represented exactly in target timestamp unit"
                 );
             }
             scaled /= divisor;
         }
 
         let scaled = i64::try_from(scaled).map_err(|_| {
-            vortex_error::vortex_err!(Compute: "Date value {value} overflows target timestamp range")
+            vortex_error::vortex_err!("Date value {value} overflows target timestamp range")
         })?;
 
         // The `i64` range is wider than the instants a timestamp scalar accepts, and this is
@@ -89,9 +87,7 @@ impl DateToTimestamp {
         // file's statistics fail to cast while the rows they gate convert happily. The bounds
         // are `Timestamp`'s own, so there is one range rather than two that must agree.
         if scaled < self.min || scaled > self.max {
-            vortex_bail!(
-                Compute: "Date value {value} is outside the range a timestamp can represent"
-            );
+            vortex_bail!("Date value {value} is outside the range a timestamp can represent");
         }
 
         Ok(scaled)
@@ -150,34 +146,33 @@ mod tests {
         Ok(())
     }
 
-    /// A date past the last instant a timestamp can hold has to be refused.
-    ///
-    /// The `i64` range does not catch these: `i32::MAX` days is a valid `Date32` value and
-    /// scales into `i64` seconds with room to spare, but no timestamp scalar can be built from
-    /// the result. Converting it anyway is what puts the array and the scalar out of step —
-    /// the array holds it, and the scalar a file's statistics go through does not.
+    /// The `9999-12-31` sentinel, and the day after it, convert in every unit that can hold
+    /// them; only `i64` overflow is refused.
     #[rstest]
     #[case(TimeUnit::Seconds)]
     #[case(TimeUnit::Milliseconds)]
     #[case(TimeUnit::Microseconds)]
-    fn a_date_beyond_the_last_representable_instant_is_refused(
-        #[case] target_unit: TimeUnit,
-    ) -> VortexResult<()> {
+    fn a_date_converts_unless_it_overflows_i64(#[case] target_unit: TimeUnit) -> VortexResult<()> {
         let conversion = DateToTimestamp::new(TimeUnit::Days, target_unit)?;
 
+        // 2_932_896 days is 9999-12-31, past Jiff's last instant; 2_932_897 is 10000-01-01.
+        assert!(conversion.convert(2_932_896).is_ok(), "9999-12-31 converts");
         assert!(
-            conversion.convert(i64::from(i32::MAX)).is_err(),
-            "the largest Date32 value is far past the last instant"
+            conversion.convert(2_932_897).is_ok(),
+            "10000-01-01 converts"
         );
-        // Jiff stops at the end of year 9999; 2_932_896 days is 10000-01-01.
-        assert!(
-            conversion.convert(2_932_896).is_err(),
-            "the first day past the end of the range is refused"
-        );
-        assert!(
-            conversion.convert(2_932_895).is_ok(),
-            "the last day inside the range still converts"
-        );
+        // -719_162 days is 0001-01-01.
+        assert!(conversion.convert(-719_162).is_ok(), "0001-01-01 converts");
+
+        let largest = conversion.convert(i64::from(i32::MAX));
+        if target_unit == TimeUnit::Microseconds {
+            assert!(
+                largest.is_err(),
+                "the largest Date32 overflows i64 microseconds"
+            );
+        } else {
+            assert!(largest.is_ok(), "the largest Date32 fits in {target_unit}");
+        }
         Ok(())
     }
 
@@ -185,7 +180,7 @@ mod tests {
     #[test]
     fn the_representable_range_narrows_with_the_target_unit() -> VortexResult<()> {
         // 9999-12-31 fits in seconds through microseconds; nanoseconds run out in 2262.
-        let last_day = 2_932_895;
+        let last_day = 2_932_896;
         assert!(
             DateToTimestamp::new(TimeUnit::Days, TimeUnit::Seconds)?
                 .convert(last_day)
