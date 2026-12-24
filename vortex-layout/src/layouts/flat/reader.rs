@@ -346,11 +346,13 @@ mod test {
     /// Holds every segment read until the test releases them, standing in for a remote store.
     struct HeldSegments {
         inner: TestSegments,
+        requests: Arc<AtomicUsize>,
         released: Shared<oneshot::Receiver<()>>,
     }
 
     impl SegmentSource for HeldSegments {
         fn request(&self, id: SegmentId) -> SegmentFuture {
+            self.requests.fetch_add(1, Ordering::Relaxed);
             let released = self.released.clone();
             let read = self.inner.request(id);
             async move {
@@ -363,16 +365,18 @@ mod test {
         }
     }
 
-    /// A reader of `array` over a wait-marked source, as an opened file has, whose reads stay
-    /// pending until the returned sender fires.
+    /// A reader of `array` over a wait-marked source, as an opened file has, whose reads are
+    /// counted in `requests` and stay pending until the returned sender fires.
     async fn held_flat_reader(
         session: &VortexSession,
         array: ArrayRef,
+        requests: Arc<AtomicUsize>,
     ) -> VortexResult<(LayoutReaderRef, oneshot::Sender<()>)> {
         let segments = TestSegments::default();
         let (release, released) = oneshot::channel();
         let source: Arc<dyn SegmentSource> = Arc::new(WaitMarkedSegmentSource::new(HeldSegments {
             inner: segments.clone(),
+            requests,
             released: released.shared(),
         }));
 
@@ -401,8 +405,13 @@ mod test {
     ) -> VortexResult<()> {
         block_on(|handle| async move {
             let session = new_session().with_handle(handle);
-            let (reader, release) =
-                held_flat_reader(&session, buffer![10, 20, 30, 40].into_array()).await?;
+            let requests = Arc::new(AtomicUsize::new(0));
+            let (reader, release) = held_flat_reader(
+                &session,
+                buffer![10, 20, 30, 40].into_array(),
+                Arc::clone(&requests),
+            )
+            .await?;
             let read = |rows: Range<u64>| -> VortexResult<BoxFuture<'static, VortexResult<()>>> {
                 let mask = MaskFuture::new_true(usize::try_from(rows.end - rows.start)?);
                 Ok(if filter {
@@ -425,6 +434,11 @@ mod test {
             let mut second = Box::pin(GatedSplit::new(read(2..4)?, Arc::clone(&gate)));
             assert!(futures::poll!(first.as_mut()).is_pending());
             assert!(futures::poll!(second.as_mut()).is_pending());
+            assert_eq!(
+                requests.load(Ordering::Relaxed),
+                1,
+                "both splits must wait on one read of the array's segment"
+            );
 
             let third = GatedSplit::new(async {}, Arc::clone(&gate)).now_or_never();
             assert!(

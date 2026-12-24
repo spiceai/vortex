@@ -129,6 +129,8 @@ struct HeldReads {
     requested: usize,
     /// The reads requested and not yet released.
     held: Vec<(SegmentId, oneshot::Sender<()>)>,
+    /// The segments whose read has completed in the future that requested it, in that order.
+    delivered: Vec<u32>,
     /// Set by [`HeldSegmentSource::release_all`]: later reads complete as soon as they are polled.
     released: bool,
 }
@@ -144,23 +146,42 @@ impl HeldSegmentSource {
         self.reads.lock().held.len()
     }
 
+    /// The segments whose read has completed in the future that requested it, sorted. A split
+    /// polls that future only while it may decode, so these are the splits that went on to
+    /// decode.
+    pub fn delivered(&self) -> Vec<u32> {
+        let mut delivered = self.reads.lock().delivered.clone();
+        delivered.sort_unstable();
+        delivered
+    }
+
     /// Completes the held read of `segment`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no read of `segment` is held.
     pub fn release(&self, segment: u32) {
-        let mut reads = self.reads.lock();
-        let position = reads
-            .held
-            .iter()
-            .position(|(id, _)| *id == SegmentId::from(segment))
-            .unwrap_or_else(|| panic!("no read of segment {segment} is held"));
-        let (_, release) = reads.held.swap_remove(position);
+        let release = {
+            let mut reads = self.reads.lock();
+            let position = reads
+                .held
+                .iter()
+                .position(|(id, _)| **id == segment)
+                .unwrap_or_else(|| panic!("no read of segment {segment} is held"));
+            reads.held.swap_remove(position).1
+        };
+        // A read whose future was dropped has no one to tell.
         release.send(()).ok();
     }
 
     /// Completes every held read, and every later read without holding it.
     pub fn release_all(&self) {
-        let mut reads = self.reads.lock();
-        reads.released = true;
-        for (_, release) in reads.held.drain(..) {
+        let held = {
+            let mut reads = self.reads.lock();
+            reads.released = true;
+            std::mem::take(&mut reads.held)
+        };
+        for (_, release) in held {
             release.send(()).ok();
         }
     }
@@ -178,10 +199,12 @@ impl SegmentSource for HeldSegmentSource {
                 reads.held.push((id, release));
             }
         }
+        let reads = Arc::clone(&self.reads);
         async move {
             released
                 .await
                 .map_err(|_| vortex_err!("the held read of segment {id} was dropped"))?;
+            reads.lock().delivered.push(*id);
             Ok(BufferHandle::new_host(ByteBuffer::empty()))
         }
         .boxed()
@@ -466,8 +489,15 @@ pub fn drain_runtime(runtime: &SingleThreadRuntime) {
     }
 }
 
-/// Run the spawned scan tasks until `done` holds, then for some turns more, so that a caller
-/// can also assert what the tasks did not go on to do.
+/// Run the spawned scan tasks for a fixed number of turns of the runtime, each of which runs
+/// the tasks that are ready, so that a caller can assert what the tasks did not go on to do.
+pub fn settle_spawned_tasks(runtime: &SingleThreadRuntime) {
+    for _ in 0..16 {
+        runtime.block_on(yield_once());
+    }
+}
+
+/// Run the spawned scan tasks until `done` holds, then let them settle.
 ///
 /// # Panics
 ///
@@ -479,7 +509,5 @@ pub fn run_spawned_tasks_until(runtime: &SingleThreadRuntime, what: &str, done: 
         runtime.block_on(yield_once());
         turns += 1;
     }
-    for _ in 0..16 {
-        runtime.block_on(yield_once());
-    }
+    settle_spawned_tasks(runtime);
 }

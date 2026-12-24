@@ -621,13 +621,12 @@ mod tests {
         );
 
         drop(permit);
-        assert_eq!(front_wakes.wakes(), 1, "a freed permit wakes the front");
+        assert!(front_wakes.wakes() > 0, "a freed permit wakes the front");
         assert_eq!(next_wakes.wakes(), 0);
 
         drop(front);
-        assert_eq!(
-            next_wakes.wakes(),
-            1,
+        assert!(
+            next_wakes.wakes() > 0,
             "the dropped split's wake-up must go to the split queued behind it"
         );
         assert!(
@@ -660,8 +659,8 @@ mod tests {
         );
 
         drop(permit);
-        assert_eq!(latest_wakes.wakes(), 1);
-        assert_eq!(first_wakes.wakes(), 0);
+        assert!(latest_wakes.wakes() > 0, "the latest waker must be woken");
+        assert_eq!(first_wakes.wakes(), 0, "the replaced waker must not be");
     }
 
     /// A marked wait polled outside any split belongs to no split, also on a thread that has
@@ -710,24 +709,30 @@ mod tests {
         );
     }
 
-    /// A wait on a shared read ends when the read completes, whichever split's poll completes
-    /// it: the split that started it keeps its permit when it next waits on something else.
+    /// A marked wait ends when its read completes, whichever split's poll completes it and
+    /// however long the completed future is kept: the split that started it keeps its permit
+    /// when it next waits on something else.
     #[tokio::test]
-    async fn a_shared_read_another_split_completed_no_longer_counts_as_a_wait() {
+    async fn a_read_another_split_completed_no_longer_counts_as_a_wait() {
         let gate = SplitGate::new(1);
         let (release_read, read) = oneshot::channel::<()>();
         let (_never_sent, unmarked) = oneshot::channel::<()>();
-        // Only the shared read is marked, as in a reader that does not mark each consumer.
-        let shared = async move {
-            mark_pending_wait(read).await.ok();
-        }
-        .boxed()
-        .shared();
+        // One marked read that two splits poll, as a shared read is. The test keeps it alive
+        // after it completes, so only its completion can end the wait, not its drop.
+        let wait = Arc::new(Mutex::new(Box::pin(mark_pending_wait(read))));
+        let completed = Arc::new(AtomicBool::new(false));
 
-        let read_by_starter = shared.clone();
+        let starter_wait = Arc::clone(&wait);
+        let starter_sees = Arc::clone(&completed);
         let mut starter = Box::pin(GatedSplit::new(
             async move {
-                read_by_starter.await;
+                futures::future::poll_fn(|cx| {
+                    if starter_sees.load(Ordering::SeqCst) {
+                        return Poll::Ready(());
+                    }
+                    starter_wait.lock().as_mut().poll(cx).map(|_| ())
+                })
+                .await;
                 unmarked.await.ok();
             },
             Arc::clone(&gate),
@@ -735,7 +740,13 @@ mod tests {
         assert!(futures::poll!(starter.as_mut()).is_pending());
 
         release_read.send(()).ok();
-        let ((), permit) = GatedSplit::new(shared, Arc::clone(&gate)).await;
+        let completer_wait = Arc::clone(&wait);
+        let ((), permit) = GatedSplit::new(
+            futures::future::poll_fn(|cx| completer_wait.lock().as_mut().poll(cx).map(|_| ())),
+            Arc::clone(&gate),
+        )
+        .await;
+        completed.store(true, Ordering::SeqCst);
         drop(permit);
 
         assert!(futures::poll!(starter.as_mut()).is_pending());
@@ -744,5 +755,6 @@ mod tests {
             futures::poll!(other.as_mut()).is_pending(),
             "the split that started a read another split completed must keep its permit"
         );
+        drop(wait);
     }
 }

@@ -679,7 +679,6 @@ mod tests {
 
         use futures::StreamExt;
         use futures::stream::BoxStream;
-        use parking_lot::Mutex;
         use vortex_array::ArrayRef;
         use vortex_error::VortexResult;
         use vortex_error::vortex_bail;
@@ -693,30 +692,26 @@ mod tests {
         use crate::scan::test::collect_scan_values;
         use crate::scan::test::run_spawned_tasks_until;
         use crate::scan::test::session_with_handle;
-
-        /// The reads a scan has requested, and one entry for each split that has decoded.
-        type Progress = (HeldSegmentSource, Arc<Mutex<Vec<usize>>>);
+        use crate::scan::test::settle_spawned_tasks;
 
         /// A scan of eight one-row splits with two decode permits and an I/O overlap of four
-        /// splits. Split `n` reads segment `n` and decodes once that read completes.
+        /// splits. Split `n` reads segment `n` and decodes once that read is delivered to it.
         fn held_read_scan(
             runtime: &SingleThreadRuntime,
             ordered: bool,
-        ) -> VortexResult<(RepeatedScan<ArrayRef>, Progress)> {
+        ) -> VortexResult<(RepeatedScan<ArrayRef>, HeldSegmentSource)> {
             let reads = HeldSegmentSource::default();
-            let decoded = Arc::new(Mutex::new(Vec::new()));
             let reader = Arc::new(
                 TestLayoutReader::new(8)
                     .with_split_size(1)
-                    .with_held_reads(reads.clone())
-                    .with_projection_masks(Arc::clone(&decoded)),
+                    .with_held_reads(reads.clone()),
             );
             let scan = ScanBuilder::new(session_with_handle(runtime.handle()), reader)
                 .with_absolute_concurrency(2)
                 .with_split_io_overlap(4)
                 .with_ordered(ordered)
                 .prepare()?;
-            Ok((scan, (reads, decoded)))
+            Ok((scan, reads))
         }
 
         /// Polls `stream` once, as a consumer that takes an output only if one is ready.
@@ -745,7 +740,7 @@ mod tests {
         #[test]
         fn split_io_overlap_reads_ahead_of_the_decode_permits() -> VortexResult<()> {
             let runtime = SingleThreadRuntime::default();
-            let (scan, (reads, decoded)) = held_read_scan(&runtime, false)?;
+            let (scan, reads) = held_read_scan(&runtime, false)?;
             let mut stream = scan.execute_stream(None)?;
 
             // No read completes: four splits wait on their reads, two more than the permits.
@@ -757,15 +752,18 @@ mod tests {
                 "the overlap bounds the splits in flight"
             );
             assert_eq!(reads.held(), 4);
-            assert_eq!(decoded.lock().len(), 0);
 
             // Three reads complete while the consumer takes nothing. Two splits decode and their
             // outputs keep both permits, so the third split has its data and cannot decode.
             for segment in 0..3 {
                 reads.release(segment);
             }
-            run_spawned_tasks_until(&runtime, "two splits decoded", || decoded.lock().len() == 2);
-            assert_eq!(decoded.lock().len(), 2, "a finished split keeps its permit");
+            run_spawned_tasks_until(&runtime, "two splits decoded", || {
+                reads.delivered().len() == 2
+            });
+            let decoded = reads.delivered();
+            assert_eq!(decoded.len(), 2, "a finished split keeps its permit");
+            assert!(decoded.iter().all(|segment| *segment < 3), "{decoded:?}");
             assert_eq!(
                 reads.requested(),
                 4,
@@ -775,9 +773,9 @@ mod tests {
             // Taking one output returns its permit, and the third split decodes.
             let first = take_ready(&runtime, &mut stream)?;
             run_spawned_tasks_until(&runtime, "a third split decoded", || {
-                decoded.lock().len() == 3
+                reads.delivered().len() == 3
             });
-            assert_eq!(decoded.lock().len(), 3);
+            assert_eq!(reads.delivered(), [0, 1, 2]);
 
             reads.release_all();
             let rest = runtime.block_on_stream(stream);
@@ -794,7 +792,7 @@ mod tests {
         #[test]
         fn split_io_overlap_is_bypassed_by_an_ordered_scan() -> VortexResult<()> {
             let runtime = SingleThreadRuntime::default();
-            let (scan, (reads, decoded)) = held_read_scan(&runtime, true)?;
+            let (scan, reads) = held_read_scan(&runtime, true)?;
             let mut stream = scan.execute_stream(None)?;
 
             assert!(poll_next(&runtime, &mut stream).is_pending());
@@ -809,7 +807,7 @@ mod tests {
             // the first split's.
             reads.release(1);
             run_spawned_tasks_until(&runtime, "the second split decoded", || {
-                decoded.lock().len() == 1
+                reads.delivered() == [1]
             });
             assert!(poll_next(&runtime, &mut stream).is_pending());
             assert_eq!(reads.requested(), 2);
@@ -828,7 +826,7 @@ mod tests {
         #[test]
         fn split_io_overlap_streams_do_not_share_decode_permits() -> VortexResult<()> {
             let runtime = SingleThreadRuntime::default();
-            let (scan, (reads, decoded)) = held_read_scan(&runtime, false)?;
+            let (scan, reads) = held_read_scan(&runtime, false)?;
             let mut low = scan.execute_stream(Some(0..4))?;
             let mut high = scan.execute_stream(Some(4..8))?;
 
@@ -839,29 +837,31 @@ mod tests {
             // Two finished splits of the low stream hold both of its permits.
             reads.release(0);
             reads.release(1);
-            run_spawned_tasks_until(&runtime, "two splits decoded", || decoded.lock().len() == 2);
+            run_spawned_tasks_until(&runtime, "the low stream decoded two splits", || {
+                reads.delivered() == [0, 1]
+            });
 
             // The high stream decodes two splits with its own permits all the same.
             reads.release(4);
             reads.release(5);
-            run_spawned_tasks_until(&runtime, "four splits decoded", || {
-                decoded.lock().len() == 4
+            run_spawned_tasks_until(&runtime, "the high stream decoded two splits", || {
+                reads.delivered() == [0, 1, 4, 5]
             });
 
             // One more read of each stream completes: every permit is held by a finished split,
-            // so neither can decode.
+            // so neither split can decode.
             reads.release(2);
             reads.release(6);
-            run_spawned_tasks_until(&runtime, "the released reads were delivered", || true);
-            assert_eq!(decoded.lock().len(), 4);
+            settle_spawned_tasks(&runtime);
+            assert_eq!(reads.delivered(), [0, 1, 4, 5]);
 
             // An output taken from the low stream lets the low stream's split decode, and not
             // the high stream's.
             let first = take_ready(&runtime, &mut low)?;
-            run_spawned_tasks_until(&runtime, "a fifth split decoded", || {
-                decoded.lock().len() == 5
+            run_spawned_tasks_until(&runtime, "the low stream decoded a third split", || {
+                reads.delivered().len() == 5
             });
-            assert_eq!(decoded.lock().len(), 5);
+            assert_eq!(reads.delivered(), [0, 1, 2, 4, 5]);
 
             reads.release_all();
             let low = runtime.block_on_stream(low);
