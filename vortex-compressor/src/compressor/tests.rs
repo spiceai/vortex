@@ -43,6 +43,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::buffer;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
+use vortex_error::vortex_err;
 use vortex_session::VortexSession;
 
 use super::CascadingCompressor;
@@ -752,7 +753,8 @@ fn sampling_uses_scheme_stats_options() -> VortexResult<()> {
     Ok(())
 }
 
-/// Narrows `i32` values to `i8`, and records the length of every array it compresses.
+/// Narrows `i32` values to `i8`, keeping every value, and records the length of every array it
+/// compresses.
 #[derive(Debug)]
 struct RecordingNarrowScheme;
 
@@ -789,9 +791,16 @@ impl Scheme for RecordingNarrowScheme {
         _compress_ctx: CompressorContext,
         _exec_ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        let len = data.array().len();
-        COMPRESSED_LENS.lock().push(len);
-        Ok(PrimitiveArray::new(Buffer::<i8>::zeroed(len), Validity::NonNullable).into_array())
+        let values = data.array_as_primitive();
+        COMPRESSED_LENS.lock().push(values.len());
+        let narrowed = values
+            .as_slice::<i32>()
+            .iter()
+            .map(|&value| {
+                i8::try_from(value).map_err(|_| vortex_err!("{value} does not fit in an i8"))
+            })
+            .collect::<VortexResult<Buffer<i8>>>()?;
+        Ok(PrimitiveArray::new(narrowed, Validity::NonNullable).into_array())
     }
 }
 
@@ -834,14 +843,36 @@ impl Scheme for HigherRatioScheme {
     }
 }
 
+/// The values the recording tests compress: `len` values in `0..100`, in an order a sample of
+/// them would not keep.
+fn recorded_values(len: i32) -> Vec<i32> {
+    (0..len).map(|i| (i * 37) % 100).collect()
+}
+
+/// Asserts that `compressed` decodes to `values`, narrowed as [`RecordingNarrowScheme`] narrows
+/// them.
+fn assert_narrowed(compressed: &ArrayRef, values: &[i32]) -> VortexResult<()> {
+    let narrowed = values
+        .iter()
+        .map(|&value| i8::try_from(value).map_err(|_| vortex_err!("{value} is not an i8")))
+        .collect::<VortexResult<Vec<i8>>>()?;
+    assert_arrays_eq!(
+        compressed.clone(),
+        PrimitiveArray::from_iter(narrowed),
+        &mut SESSION.create_execution_ctx()
+    );
+    Ok(())
+}
+
 fn recorded_compress(
     schemes: Vec<&'static dyn Scheme>,
     compress_ctx: CompressorContext,
+    values: &[i32],
 ) -> VortexResult<(ArrayRef, Vec<usize>)> {
     let _guard = RECORDING_LOCK.lock();
     COMPRESSED_LENS.lock().clear();
 
-    let array = PrimitiveArray::from_iter(0i32..100);
+    let array = PrimitiveArray::from_iter(values.iter().copied());
     let compressed = CascadingCompressor::new(schemes).compress_canonical(
         Canonical::Primitive(array),
         compress_ctx,
@@ -852,26 +883,51 @@ fn recorded_compress(
 
 #[test]
 fn compressing_a_sample_compresses_the_winner_once() -> VortexResult<()> {
+    let values = recorded_values(100);
     let (compressed, lens) = recorded_compress(
         vec![&RecordingNarrowScheme],
         CompressorContext::new().with_sampling(),
+        &values,
     )?;
 
     assert_eq!(compressed.dtype().as_ptype(), PType::I8);
     assert_eq!(lens, [100]);
-    Ok(())
+    assert_narrowed(&compressed, &values)
 }
 
 #[test]
 fn compressing_a_whole_array_does_not_reuse_its_estimate() -> VortexResult<()> {
     // The estimate of an array too short to sample also compresses all of it, but as a sample:
     // schemes may choose differently there, so the array is compressed again.
-    let (compressed, lens) =
-        recorded_compress(vec![&RecordingNarrowScheme], CompressorContext::new())?;
+    let values = recorded_values(100);
+    let (compressed, lens) = recorded_compress(
+        vec![&RecordingNarrowScheme],
+        CompressorContext::new(),
+        &values,
+    )?;
 
     assert_eq!(compressed.dtype().as_ptype(), PType::I8);
     assert_eq!(lens, [100, 100]);
-    Ok(())
+    assert_narrowed(&compressed, &values)
+}
+
+#[test]
+fn compressing_an_array_long_enough_to_sample_compresses_all_of_it_after_its_sample()
+-> VortexResult<()> {
+    // The estimate compresses a sample, a subset of the values in another order; only
+    // compressing the whole array again gives back every value.
+    let values = recorded_values(8_192);
+    let (compressed, lens) = recorded_compress(
+        vec![&RecordingNarrowScheme],
+        CompressorContext::new(),
+        &values,
+    )?;
+
+    assert_eq!(compressed.dtype().as_ptype(), PType::I8);
+    assert_eq!(lens.len(), 2, "{lens:?}");
+    assert!(lens[0] < values.len(), "{lens:?}");
+    assert_eq!(lens[1], values.len());
+    assert_narrowed(&compressed, &values)
 }
 
 #[test]
