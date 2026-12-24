@@ -363,11 +363,17 @@ impl LayoutReader for DictReader {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::sync::Arc;
     use std::sync::LazyLock;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use futures::FutureExt;
+    use futures::channel::oneshot;
+    use futures::future::BoxFuture;
+    use futures::future::Shared;
+    use parking_lot::Mutex;
     use rstest::rstest;
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
@@ -402,10 +408,12 @@ mod tests {
     use vortex_btrblocks::BtrBlocksCompressorBuilder;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
+    use vortex_error::vortex_err;
     use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
+    use vortex_mask::Mask;
     use vortex_session::VortexSession;
 
     use super::DictReader;
@@ -417,10 +425,13 @@ mod tests {
     use crate::layouts::dict::writer::DictLayoutOptions;
     use crate::layouts::dict::writer::DictStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::scan::split_gate::GatedSplit;
+    use crate::scan::split_gate::SplitGate;
     use crate::segments::SegmentFuture;
     use crate::segments::SegmentId;
     use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
+    use crate::segments::WaitMarkedSegmentSource;
     use crate::sequence::SequenceId;
     use crate::sequence::SequentialArrayStreamExt;
     use crate::sequence::SequentialStreamAdapter;
@@ -858,6 +869,112 @@ mod tests {
         let (outer, inner) = split_bound(expr.clone(), &dtype).unwrap();
         assert_eq!(outer, expr.bind(&dtype).unwrap());
         assert_eq!(inner, None);
+    }
+
+    /// Holds every segment read until the test releases them, standing in for a remote store.
+    struct HeldSegments {
+        inner: Arc<TestSegments>,
+        /// The segment of every read requested so far.
+        requested: Arc<Mutex<Vec<SegmentId>>>,
+        released: Shared<oneshot::Receiver<()>>,
+    }
+
+    impl SegmentSource for HeldSegments {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            self.requested.lock().push(id);
+            let released = self.released.clone();
+            let read = self.inner.request(id);
+            async move {
+                released
+                    .await
+                    .map_err(|_| vortex_err!("the held read was never released"))?;
+                read.await
+            }
+            .boxed()
+        }
+    }
+
+    /// Two splits that project one dict layout wait on one read of its values, and each lends
+    /// its decode permit for that wait. The row masks are still pending, so neither split has
+    /// read its codes: the wait on the values is the only marked wait of the split that did
+    /// not start the read.
+    #[test]
+    fn splits_pending_on_one_dict_values_array_each_lend_their_decode_permit() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let array = VarBinArray::from_iter(
+                (0..64)
+                    .flat_map(|_| ["alpha", "beta", "gamma", "delta"])
+                    .map(Some),
+                DType::Utf8(Nullability::NonNullable),
+            )
+            .into_array();
+            let (layout, segments) = write_dict_layout(array, &session).await;
+
+            let requested = Arc::new(Mutex::new(Vec::new()));
+            let (release, released) = oneshot::channel();
+            let source: Arc<dyn SegmentSource> =
+                Arc::new(WaitMarkedSegmentSource::new(HeldSegments {
+                    inner: segments,
+                    requested: Arc::clone(&requested),
+                    released: released.shared(),
+                }));
+            let reader = layout.new_reader("dict".into(), source, &session, &Default::default())?;
+            let expr = root().bind(reader.dtype())?;
+
+            let (resolve_masks, masks_resolved) = oneshot::channel::<()>();
+            let masks_resolved = masks_resolved.shared();
+            let read = |rows: Range<u64>| -> VortexResult<BoxFuture<'static, VortexResult<()>>> {
+                let len = usize::try_from(rows.end - rows.start)?;
+                let resolved = masks_resolved.clone();
+                let mask = MaskFuture::new(len, async move {
+                    resolved
+                        .await
+                        .map_err(|_| vortex_err!("the row mask was never resolved"))?;
+                    Ok(Mask::new_true(len))
+                });
+                Ok(reader
+                    .projection_evaluation(&rows, &expr, mask)?
+                    .map(|array| array.map(drop))
+                    .boxed())
+            };
+
+            let gate = SplitGate::new(1);
+            let mut first = Box::pin(GatedSplit::new(read(0..128)?, Arc::clone(&gate)));
+            let mut second = Box::pin(GatedSplit::new(read(128..256)?, Arc::clone(&gate)));
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            let mut segments = requested.lock().clone();
+            assert!(!segments.is_empty(), "the values must have been requested");
+            let reads = segments.len();
+            segments.sort_unstable();
+            segments.dedup();
+            assert_eq!(
+                segments.len(),
+                reads,
+                "both splits must wait on one read of the values, not on a read each"
+            );
+
+            let third = GatedSplit::new(async {}, Arc::clone(&gate)).now_or_never();
+            assert!(
+                third.is_some(),
+                "both splits waiting on the dict values must have lent the permit"
+            );
+            drop(third);
+
+            resolve_masks
+                .send(())
+                .map_err(|()| vortex_err!("the row masks were dropped"))?;
+            release
+                .send(())
+                .map_err(|()| vortex_err!("the held reads were dropped"))?;
+            for split in [first, second] {
+                let (rows, permit) = split.await;
+                rows?;
+                drop(permit);
+            }
+            Ok(())
+        })
     }
 
     #[test]

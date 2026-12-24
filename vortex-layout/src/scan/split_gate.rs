@@ -745,7 +745,8 @@ mod tests {
             futures::future::poll_fn(|cx| completer_wait.lock().as_mut().poll(cx).map(|_| ())),
             Arc::clone(&gate),
         )
-        .await;
+        .now_or_never()
+        .expect("the split waiting on the read must have lent its permit");
         completed.store(true, Ordering::SeqCst);
         drop(permit);
 
