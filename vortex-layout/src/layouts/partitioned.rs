@@ -30,6 +30,10 @@ use vortex_utils::aliases::hash_map::HashMap;
 
 use crate::ArrayFuture;
 
+/// A filter over several partitions is evaluated on the kept rows alone when the incoming mask
+/// keeps less than this share of its rows, as a flat layout evaluates a filter under a mask.
+const KEPT_ROWS_EVAL_DENSITY: f64 = 0.2;
+
 /// A bound partitioned expression, cached together with what its evaluation needs, so that
 /// neither has to be rebuilt per split.
 pub(crate) struct PartitionedEval<P> {
@@ -100,7 +104,8 @@ impl<P: Send + Sync + 'static> PartitionedEval<P> {
         array_fn: impl Fn(&P, &BoundExpression, MaskFuture) -> VortexResult<ArrayFuture>,
         session: VortexSession,
     ) -> VortexResult<MaskFuture> {
-        // Construct evaluations for each child.
+        // Construct evaluations for each child. A partition evaluated as an array has two, over
+        // every row and over the rows the incoming mask keeps; only one of them is awaited.
         let field_evals: Vec<_> = self
             .expr
             .partition_annotations
@@ -116,30 +121,46 @@ impl<P: Send + Sync + 'static> PartitionedEval<P> {
                     } else {
                         // Otherwise, we evaluate the projection as an array, and combine the results
                         // at the end.
-                        PartitionEval::Array(array_fn(
-                            annotation,
-                            expr,
-                            MaskFuture::new_true(mask.len()),
-                        )?)
+                        PartitionEval::Array {
+                            all: array_fn(annotation, expr, MaskFuture::new_true(mask.len()))?,
+                            kept: array_fn(annotation, expr, mask.clone())?,
+                        }
                     },
                 )
             })
             .try_collect()?;
 
         Ok(MaskFuture::new(mask.len(), async move {
+            // The incoming mask comes first: a partition is not read for a split it left no row
+            // of, and where it left few, the partitions and the root are evaluated on those
+            // rows alone, so a selective conjunct ahead of this one spares it the others.
+            let mask = mask.await?;
+            if mask.all_false() {
+                return Ok(mask);
+            }
+            let kept_only = mask.density() < KEPT_ROWS_EVAL_DENSITY;
+
             // TODO(ngates): ideally we'd spawn these so the CPU can be utilized more effectively.
-            let field_arrays = try_join_all(field_evals.into_iter().map(|eval| async move {
-                match eval {
-                    PartitionEval::Mask(eval) => Ok(eval.await?.into_array()),
-                    PartitionEval::Array(eval) => eval.await,
+            let field_arrays = try_join_all(field_evals.into_iter().map(|eval| {
+                let mask = mask.clone();
+                async move {
+                    match eval {
+                        PartitionEval::Mask(eval) => {
+                            let array = eval.await?.into_array();
+                            if kept_only { array.filter(mask) } else { Ok(array) }
+                        }
+                        PartitionEval::Array { all, kept } => {
+                            if kept_only { kept.await } else { all.await }
+                        }
+                    }
                 }
-            }));
-            let (field_arrays, mask) = try_join!(field_arrays, mask)?;
+            }))
+            .await?;
 
             let root_scope = StructArray::try_new(
                 self.expr.partition_names.clone(),
                 field_arrays,
-                mask.len(),
+                if kept_only { mask.true_count() } else { mask.len() },
                 Validity::NonNullable,
             )?
             .into_array();
@@ -150,9 +171,11 @@ impl<P: Send + Sync + 'static> PartitionedEval<P> {
                 .fill_null(false)?
                 .execute::<Mask>(&mut ctx)?;
 
-            let mask = mask.bitand(&root_mask);
-
-            Ok(mask)
+            Ok(if kept_only {
+                mask.intersect_by_rank(&root_mask)
+            } else {
+                mask.bitand(&root_mask)
+            })
         }))
     }
 
@@ -205,5 +228,5 @@ impl<P: Send + Sync + 'static> PartitionedEval<P> {
 
 enum PartitionEval {
     Mask(MaskFuture),
-    Array(ArrayFuture),
+    Array { all: ArrayFuture, kept: ArrayFuture },
 }

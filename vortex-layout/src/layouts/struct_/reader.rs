@@ -618,6 +618,7 @@ mod tests {
     use vortex_array::dtype::StructFields;
     use vortex_array::expr::Expression;
     use vortex_array::expr::and;
+    use vortex_array::expr::checked_add;
     use vortex_array::expr::col;
     use vortex_array::expr::eq;
     use vortex_array::expr::get_item;
@@ -723,6 +724,37 @@ mod tests {
                     .into_array()
                     .to_array_stream()
                     .sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await
+        })
+        .unwrap();
+
+        (segments, layout)
+    }
+
+    /// A layout of ten rows over the fields `a` and `b`.
+    fn two_field_layout(a: ArrayRef, b: ArrayRef) -> (Arc<dyn SegmentSource>, LayoutRef) {
+        let ctx = ArrayContext::empty();
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let strategy = TableStrategy::new(
+            Arc::new(FlatLayoutStrategy::default()),
+            Arc::new(FlatLayoutStrategy::default()),
+        );
+        let segments2 = Arc::<TestSegments>::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(
+                    ctx.into(),
+                    segments2,
+                    StructArray::from_fields([("a", a), ("b", b)].as_slice())
+                        .unwrap()
+                        .into_array()
+                        .to_array_stream()
+                        .sequenced(ptr),
                     eof,
                     &session,
                 )
@@ -988,6 +1020,74 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, Mask::from_iter([true, true, true]));
+    }
+
+    /// A filter over two fields gives the rows that pass among those the incoming mask keeps,
+    /// whether the mask keeps every row, most, few or none.
+    #[rstest]
+    #[case::every_row(
+        [true; 10],
+        [false, true, true, false, false, false, false, false, true, true]
+    )]
+    #[case::most_rows(
+        [true, false, true, true, true, true, true, true, true, true],
+        [false, false, true, false, false, false, false, false, true, true]
+    )]
+    #[case::one_row_that_passes(
+        [false, false, false, false, false, false, false, false, true, false],
+        [false, false, false, false, false, false, false, false, true, false]
+    )]
+    #[case::one_row_that_fails([false, false, false, true, false, false, false, false, false, false], [false; 10])]
+    #[case::no_row([false; 10], [false; 10])]
+    fn test_struct_layout_filter_over_two_fields_under_a_mask(
+        #[case] incoming: [bool; 10],
+        #[case] expected: [bool; 10],
+    ) {
+        let (segments, layout) = two_field_layout(
+            buffer![1, 9, 8, 8, 3, 8, 2, 7, 8, 9].into_array(),
+            buffer![0, 0, 4, 6, 0, 5, 0, 0, 1, 0].into_array(),
+        );
+        let reader = layout
+            .new_reader("".into(), segments, &SESSION, &Default::default())
+            .unwrap();
+        let filt = or(
+            gt(col("a"), lit(8)),
+            and(eq(col("a"), lit(8)), lt(col("b"), lit(5))),
+        )
+        .bind(reader.dtype())
+        .unwrap();
+        let result = block_on(|_| {
+            reader
+                .filter_evaluation(&(0..10), &filt, MaskFuture::ready(Mask::from_iter(incoming)))
+                .unwrap()
+        })
+        .unwrap();
+        assert_eq!(result, Mask::from_iter(expected));
+    }
+
+    /// Under a mask that keeps few rows, a filter over two fields is evaluated on those rows
+    /// alone: the sum of the first row overflows, and the mask leaves that row out.
+    #[rstest]
+    fn test_struct_layout_filter_over_two_fields_reads_only_the_rows_a_sparse_mask_keeps() {
+        let (segments, layout) = two_field_layout(
+            buffer![i32::MAX, 1, 2, 3, 4, 5, 6, 7, 8, 9].into_array(),
+            buffer![1, 1, 1, 1, 1, 1, 1, 1, 1, 1].into_array(),
+        );
+        let reader = layout
+            .new_reader("".into(), segments, &SESSION, &Default::default())
+            .unwrap();
+        let filt = lt(checked_add(col("a"), col("b")), lit(9))
+            .bind(reader.dtype())
+            .unwrap();
+        let mut kept = [false; 10];
+        kept[7] = true;
+        let result = block_on(|_| {
+            reader
+                .filter_evaluation(&(0..10), &filt, MaskFuture::ready(Mask::from_iter(kept)))
+                .unwrap()
+        })
+        .unwrap();
+        assert_eq!(result, Mask::from_iter(kept));
     }
 
     #[rstest]
