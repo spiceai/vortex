@@ -734,7 +734,7 @@ mod tests {
         (segments, layout)
     }
 
-    /// A layout of ten rows over the fields `a` and `b`.
+    /// A layout over the fields `a` and `b`.
     fn two_field_layout(a: ArrayRef, b: ArrayRef) -> (Arc<dyn SegmentSource>, LayoutRef) {
         let ctx = ArrayContext::empty();
         let segments = Arc::new(TestSegments::default());
@@ -1038,6 +1038,10 @@ mod tests {
         [false, false, false, false, false, false, false, false, true, false]
     )]
     #[case::one_row_that_fails([false, false, false, true, false, false, false, false, false, false], [false; 10])]
+    #[case::two_rows(
+        [true, false, false, false, false, false, false, false, true, false],
+        [false, false, false, false, false, false, false, false, true, false]
+    )]
     #[case::no_row([false; 10], [false; 10])]
     fn test_struct_layout_filter_over_two_fields_under_a_mask(
         #[case] incoming: [bool; 10],
@@ -1058,7 +1062,11 @@ mod tests {
         .unwrap();
         let result = block_on(|_| {
             reader
-                .filter_evaluation(&(0..10), &filt, MaskFuture::ready(Mask::from_iter(incoming)))
+                .filter_evaluation(
+                    &(0..10),
+                    &filt,
+                    MaskFuture::ready(Mask::from_iter(incoming)),
+                )
                 .unwrap()
         })
         .unwrap();
@@ -1088,6 +1096,138 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result, Mask::from_iter(kept));
+    }
+
+    /// Two overlapping reads of a nonzero range. The result is in the original
+    /// row positions, including across bit 64. A null sum does not pass.
+    #[test]
+    fn test_struct_layout_filter_over_two_fields_preserves_sparse_ranks() -> VortexResult<()> {
+        let (segments, layout) = two_field_layout(
+            PrimitiveArray::from_option_iter((0..104).map(|i| (i != 68).then_some(i))).into_array(),
+            PrimitiveArray::from_iter(vec![1i32; 104]).into_array(),
+        );
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let filter = gt(checked_add(col("a"), col("b")), lit(67)).bind(reader.dtype())?;
+        let rows = |positions: &[usize]| Mask::from_iter((0..100).map(|i| positions.contains(&i)));
+        let first = MaskFuture::ready(rows(&[0, 63, 64, 65, 66, 97]));
+        let second = MaskFuture::new(100, async move { Ok(rows(&[2, 61, 64, 65, 99])) });
+        let a = reader.filter_evaluation(&(3..103), &filter, first)?;
+        let b = reader.filter_evaluation(&(3..103), &filter, second)?;
+        let (a, b) = block_on(|_| async move { futures::try_join!(a, b) })?;
+        assert_eq!(a, rows(&[64, 66, 97]));
+        assert_eq!(b, rows(&[64, 99]));
+        Ok(())
+    }
+
+    /// An incoming sparse mask may be dense within an individual chunk.
+    #[rstest]
+    #[case::ready(true)]
+    #[case::pending(false)]
+    fn test_struct_layout_filter_over_two_fields_in_chunks(
+        #[case] ready: bool,
+    ) -> VortexResult<()> {
+        let chunk = |a: Vec<i32>| -> VortexResult<ArrayRef> {
+            let b = PrimitiveArray::from_iter(vec![1i32; a.len()]).into_array();
+            let a = PrimitiveArray::from_iter(a).into_array();
+            Ok(StructArray::from_fields([("a", a), ("b", b)].as_slice())?.into_array())
+        };
+        let data =
+            ChunkedArray::from_iter([chunk(vec![i32::MAX, 1])?, chunk(vec![0; 8])?]).into_array();
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let strategy = TableStrategy::new(
+            Arc::new(FlatLayoutStrategy::default()),
+            Arc::new(ChunkedLayoutStrategy::new(FlatLayoutStrategy::default())),
+        );
+        let sink = Arc::clone(&segments);
+        let layout = block_on(|handle| async move {
+            let session = new_session().with_handle(handle);
+            strategy
+                .write_stream(
+                    ArrayContext::empty().into(),
+                    sink,
+                    data.to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await
+        })?;
+        let reader = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+        let filter = or(
+            lt(checked_add(col("a"), lit(1)), lit(9)),
+            eq(col("b"), lit(0)),
+        )
+        .bind(reader.dtype())?;
+        let only_second = Mask::from_iter((0..10).map(|i| i == 1));
+        let incoming = only_second.clone();
+        let mask = if ready {
+            MaskFuture::ready(incoming)
+        } else {
+            MaskFuture::new(10, async move { Ok(incoming) })
+        };
+        let evaluation = reader.filter_evaluation(&(0..10), &filter, mask)?;
+        assert_eq!(block_on(|_| evaluation)?, only_second);
+
+        let first = Mask::from_iter((0..10).map(|i| i == 0));
+        let evaluation = reader.filter_evaluation(&(0..10), &filter, MaskFuture::ready(first))?;
+        let error = block_on(|_| evaluation).expect_err("the retained sum overflows");
+        assert!(
+            error
+                .to_string()
+                .contains("integer overflow in checked add"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    /// No partition of a split known to be empty needs a segment.
+    #[test]
+    fn test_struct_layout_filter_over_two_fields_empty_selection() -> VortexResult<()> {
+        let (segments, layout) =
+            two_field_layout(buffer![1, 2, 3].into_array(), buffer![3, 2, 1].into_array());
+        let source = Arc::new(CountingSegmentSource::new(segments));
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::clone(&source) as Arc<dyn SegmentSource>,
+            &SESSION,
+            &Default::default(),
+        )?;
+        let filter = lt(col("a"), col("b")).bind(reader.dtype())?;
+        let empty = Mask::new_false(3);
+        let result =
+            reader.filter_evaluation(&(0..3), &filter, MaskFuture::ready(empty.clone()))?;
+        assert_eq!(block_on(|_| result)?, empty);
+        assert_eq!(source.requests(), 0);
+        Ok(())
+    }
+
+    /// LayoutReader registers reads for coalescing before waiting on a
+    /// pending conjunct. Each flat field has one segment, requested once
+    /// even if the conjunct ultimately rules out every row.
+    #[rstest]
+    #[case::empty([false; 3], [false; 3])]
+    #[case::partial([true, false, true], [true, false, false])]
+    #[case::full([true; 3], [true, false, false])]
+    fn test_struct_layout_filter_over_two_fields_pending_selection(
+        #[case] incoming: [bool; 3],
+        #[case] expected: [bool; 3],
+    ) -> VortexResult<()> {
+        let (segments, layout) =
+            two_field_layout(buffer![1, 2, 3].into_array(), buffer![3, 2, 1].into_array());
+        let source = Arc::new(CountingSegmentSource::new(segments));
+        let reader = layout.new_reader(
+            "".into(),
+            Arc::clone(&source) as Arc<dyn SegmentSource>,
+            &SESSION,
+            &Default::default(),
+        )?;
+        let filter = lt(col("a"), col("b")).bind(reader.dtype())?;
+        let mask = MaskFuture::new(3, async move { Ok(Mask::from_iter(incoming)) });
+        let result = reader.filter_evaluation(&(0..3), &filter, mask)?;
+        assert_eq!(source.requests(), 2);
+        assert_eq!(block_on(|_| result)?, Mask::from_iter(expected));
+        assert_eq!(source.requests(), 2);
+        Ok(())
     }
 
     #[rstest]
