@@ -39,6 +39,9 @@ use crate::scan::filter::FilterExpr;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
 use crate::scan::scan_builder::SplitConcurrency;
+use crate::scan::split_gate::DecodePermit;
+use crate::scan::split_gate::GatedSplit;
+use crate::scan::split_gate::SplitGate;
 use crate::scan::splits::Splits;
 use crate::scan::tasks::SplitFuture;
 use crate::scan::tasks::TaskContext;
@@ -63,6 +66,9 @@ pub struct RepeatedScan<A> {
     splits: Splits,
     /// How many splits to make progress on concurrently.
     concurrency: SplitConcurrency,
+    /// Splits allowed in flight beyond `concurrency`, see
+    /// [`ScanBuilder::with_split_io_overlap`](crate::scan::scan_builder::ScanBuilder::with_split_io_overlap).
+    max_splits_in_flight: Option<usize>,
     /// Function to apply to each [`ArrayRef`] within the spawned split tasks.
     map_fn: MapFn<A>,
     /// Maximal number of rows to read (after filtering).
@@ -141,6 +147,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
         selection: Selection,
         splits: Splits,
         concurrency: SplitConcurrency,
+        max_splits_in_flight: Option<usize>,
         map_fn: MapFn<A>,
         limit: Option<ScanLimit>,
         dtype: DType,
@@ -155,6 +162,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
             selection,
             splits,
             concurrency,
+            max_splits_in_flight,
             map_fn,
             limit,
             dtype,
@@ -249,6 +257,12 @@ impl<A: 'static + Send> RepeatedScan<A> {
         let ordered = self.ordered;
         let ctx = self.task_context();
 
+        // Only an unordered scan can overlap I/O: see `ScanBuilder::with_split_io_overlap`.
+        let gate = match self.max_splits_in_flight {
+            Some(max) if !ordered && max > concurrency => Some((SplitGate::new(concurrency), max)),
+            _ => None,
+        };
+
         let map_fn = &self.map_fn;
 
         let arrays = match self.limit.as_ref().map(ScanLimit::budget) {
@@ -326,12 +340,13 @@ impl<A: 'static + Send> RepeatedScan<A> {
                     }
                 });
                 let map_fn = Arc::clone(map_fn);
+                let split_gate = gate.as_ref().map(|(gate, _)| Arc::clone(gate));
                 let tasks = stream::iter(work).map(move |work| {
                     let ctx = Arc::clone(&ctx);
                     let map_fn = Arc::clone(&map_fn);
                     // Build the split inside its admitted task so its reads register only once
                     // admitted; a separate `spawn_cpu` is a second task on the same Tokio pool.
-                    handle.spawn(async move {
+                    let split = async move {
                         let task = match work {
                             SplitWork::Exec(row_mask) => split_exec(&ctx, row_mask),
                             SplitWork::Projection(row_range, mask) => {
@@ -339,10 +354,24 @@ impl<A: 'static + Send> RepeatedScan<A> {
                             }
                         }?;
                         map_split(task, &map_fn).await
-                    })
+                    };
+                    match &split_gate {
+                        Some(gate) => handle
+                            .spawn(GatedSplit::new(split, Arc::clone(gate)))
+                            .boxed(),
+                        None => handle
+                            .spawn(split.map(|output| (output, None::<DecodePermit>)))
+                            .boxed(),
+                    }
                 });
-                buffer(tasks, ordered, concurrency)
-                    .filter_map(|array| future::ready(array.transpose()))
+                let in_flight = gate.as_ref().map_or(concurrency, |(_, max)| *max);
+                // The permit of a finished split travels with its output and is dropped when the
+                // output leaves the stream.
+                buffer(tasks, ordered, in_flight)
+                    .filter_map(|(array, permit)| {
+                        drop(permit);
+                        future::ready(array.transpose())
+                    })
                     .boxed()
             }
         };
@@ -586,6 +615,264 @@ mod tests {
         assert_bounded_scan(&values, ROW_COUNT, &probe, concurrency);
 
         Ok(())
+    }
+
+    /// A split is built under its decode permit and gives the permit back only while it waits
+    /// on marked segment I/O. Splits that never wait therefore stay within the scan's
+    /// concurrency even with a wider I/O overlap, ordered or not, and every row is returned once.
+    /// The overlap itself is covered by `split_gate::tests`.
+    #[rstest]
+    #[case::unordered(false)]
+    #[case::ordered(true)]
+    fn split_io_overlap_without_io_waits_keeps_splits_within_the_concurrency(
+        #[case] ordered: bool,
+    ) -> VortexResult<()> {
+        use vortex_array::VortexSessionExecute;
+        use vortex_io::runtime::BlockingRuntime;
+        use vortex_io::runtime::single::SingleThreadRuntime;
+
+        use crate::scan::scan_builder::ScanBuilder;
+        use crate::scan::test::SCAN_SESSION;
+        use crate::scan::test::SplitProbe;
+        use crate::scan::test::TestLayoutReader;
+        use crate::scan::test::assert_bounded_scan;
+        use crate::scan::test::session_with_handle;
+
+        const ROW_COUNT: usize = 8;
+
+        let mut ctx = SCAN_SESSION.create_execution_ctx();
+        let probe = Arc::new(SplitProbe::default());
+        let reader = Arc::new(
+            TestLayoutReader::new(ROW_COUNT as u64)
+                .with_split_size(1)
+                .with_split_probe(Arc::clone(&probe)),
+        );
+
+        let runtime = SingleThreadRuntime::default();
+        let session = session_with_handle(runtime.handle());
+
+        let scan = ScanBuilder::new(session, reader)
+            .with_absolute_concurrency(2)
+            .with_split_io_overlap(6)
+            .with_ordered(ordered)
+            .prepare()?;
+
+        let mut values = Vec::new();
+        for chunk in runtime.block_on_stream(scan.execute_stream(None)?) {
+            let prim = chunk?.execute::<PrimitiveArray>(&mut ctx)?;
+            values.extend(prim.into_buffer::<i32>().iter().copied());
+        }
+
+        if !ordered {
+            values.sort_unstable();
+        }
+        assert_bounded_scan(&values, ROW_COUNT, &probe, 2);
+
+        Ok(())
+    }
+
+    /// Scans whose splits each wait on one segment read that the test completes by hand.
+    mod held_reads {
+        use std::iter;
+        use std::sync::Arc;
+        use std::task::Poll;
+
+        use futures::StreamExt;
+        use futures::stream::BoxStream;
+        use vortex_array::ArrayRef;
+        use vortex_error::VortexResult;
+        use vortex_error::vortex_bail;
+        use vortex_io::runtime::BlockingRuntime;
+        use vortex_io::runtime::single::SingleThreadRuntime;
+
+        use crate::scan::repeated_scan::RepeatedScan;
+        use crate::scan::scan_builder::ScanBuilder;
+        use crate::scan::test::HeldSegmentSource;
+        use crate::scan::test::TestLayoutReader;
+        use crate::scan::test::collect_scan_values;
+        use crate::scan::test::run_spawned_tasks_until;
+        use crate::scan::test::session_with_handle;
+        use crate::scan::test::settle_spawned_tasks;
+
+        /// A scan of eight one-row splits with two decode permits and an I/O overlap of four
+        /// splits. Split `n` reads segment `n` and decodes once that read is delivered to it.
+        fn held_read_scan(
+            runtime: &SingleThreadRuntime,
+            ordered: bool,
+        ) -> VortexResult<(RepeatedScan<ArrayRef>, HeldSegmentSource)> {
+            let reads = HeldSegmentSource::default();
+            let reader = Arc::new(
+                TestLayoutReader::new(8)
+                    .with_split_size(1)
+                    .with_held_reads(reads.clone()),
+            );
+            let scan = ScanBuilder::new(session_with_handle(runtime.handle()), reader)
+                .with_absolute_concurrency(2)
+                .with_split_io_overlap(4)
+                .with_ordered(ordered)
+                .prepare()?;
+            Ok((scan, reads))
+        }
+
+        /// Polls `stream` once, as a consumer that takes an output only if one is ready.
+        fn poll_next(
+            runtime: &SingleThreadRuntime,
+            stream: &mut BoxStream<'static, VortexResult<ArrayRef>>,
+        ) -> Poll<Option<VortexResult<ArrayRef>>> {
+            runtime.block_on(async { futures::poll!(stream.next()) })
+        }
+
+        /// Takes the output that must be ready on `stream`.
+        fn take_ready(
+            runtime: &SingleThreadRuntime,
+            stream: &mut BoxStream<'static, VortexResult<ArrayRef>>,
+        ) -> VortexResult<ArrayRef> {
+            match poll_next(runtime, stream) {
+                Poll::Ready(Some(array)) => array,
+                Poll::Ready(None) => vortex_bail!("the stream ended"),
+                Poll::Pending => vortex_bail!("a finished split's output must be ready"),
+            }
+        }
+
+        /// With an I/O overlap, an unordered scan keeps more splits waiting on reads than it has
+        /// decode permits, and no more than the overlap. A finished split keeps its permit until
+        /// its output leaves the stream, and taking an output lets the next split decode.
+        #[test]
+        fn split_io_overlap_reads_ahead_of_the_decode_permits() -> VortexResult<()> {
+            let runtime = SingleThreadRuntime::default();
+            let (scan, reads) = held_read_scan(&runtime, false)?;
+            let mut stream = scan.execute_stream(None)?;
+
+            // No read completes: four splits wait on their reads, two more than the permits.
+            assert!(poll_next(&runtime, &mut stream).is_pending());
+            run_spawned_tasks_until(&runtime, "four reads requested", || reads.requested() == 4);
+            assert_eq!(
+                reads.requested(),
+                4,
+                "the overlap bounds the splits in flight"
+            );
+            assert_eq!(reads.held(), 4);
+
+            // Three reads complete while the consumer takes nothing. Two splits decode and their
+            // outputs keep both permits, so the third split has its data and cannot decode.
+            for segment in 0..3 {
+                reads.release(segment);
+            }
+            run_spawned_tasks_until(&runtime, "two splits decoded", || {
+                reads.delivered().len() == 2
+            });
+            let decoded = reads.delivered();
+            assert_eq!(decoded.len(), 2, "a finished split keeps its permit");
+            assert!(decoded.iter().all(|segment| *segment < 3), "{decoded:?}");
+            assert_eq!(
+                reads.requested(),
+                4,
+                "a paused consumer admits no further split"
+            );
+
+            // Taking one output returns its permit, and the third split decodes.
+            let first = take_ready(&runtime, &mut stream)?;
+            run_spawned_tasks_until(&runtime, "a third split decoded", || {
+                reads.delivered().len() == 3
+            });
+            assert_eq!(reads.delivered(), [0, 1, 2]);
+
+            reads.release_all();
+            let rest = runtime.block_on_stream(stream);
+            let mut values = collect_scan_values(iter::once(Ok(first)).chain(rest))?;
+            values.sort_unstable();
+            assert_eq!(values, (0..8).collect::<Vec<i32>>());
+            assert_eq!(reads.requested(), 8);
+            Ok(())
+        }
+
+        /// An ordered scan ignores the overlap: it keeps only as many splits in flight as its
+        /// concurrency, and a read that completes out of order neither stalls it nor reorders
+        /// its rows.
+        #[test]
+        fn split_io_overlap_is_bypassed_by_an_ordered_scan() -> VortexResult<()> {
+            let runtime = SingleThreadRuntime::default();
+            let (scan, reads) = held_read_scan(&runtime, true)?;
+            let mut stream = scan.execute_stream(None)?;
+
+            assert!(poll_next(&runtime, &mut stream).is_pending());
+            run_spawned_tasks_until(&runtime, "two reads requested", || reads.requested() == 2);
+            assert_eq!(
+                reads.requested(),
+                2,
+                "an ordered scan stays within its concurrency"
+            );
+
+            // The second split's read completes first: it decodes, and its output waits for
+            // the first split's.
+            reads.release(1);
+            run_spawned_tasks_until(&runtime, "the second split decoded", || {
+                reads.delivered() == [1]
+            });
+            assert!(poll_next(&runtime, &mut stream).is_pending());
+            assert_eq!(reads.requested(), 2);
+
+            reads.release_all();
+            let values = collect_scan_values(runtime.block_on_stream(stream))?;
+            assert_eq!(values, (0..8).collect::<Vec<i32>>());
+            assert_eq!(reads.requested(), 8);
+            Ok(())
+        }
+
+        /// Two streams of one scan share its reader and its segment source, and each has decode
+        /// permits of its own: finished splits that hold every permit of one stream do not keep
+        /// the other stream from decoding, and a permit returned to one stream is not used by
+        /// the other.
+        #[test]
+        fn split_io_overlap_streams_do_not_share_decode_permits() -> VortexResult<()> {
+            let runtime = SingleThreadRuntime::default();
+            let (scan, reads) = held_read_scan(&runtime, false)?;
+            let mut low = scan.execute_stream(Some(0..4))?;
+            let mut high = scan.execute_stream(Some(4..8))?;
+
+            assert!(poll_next(&runtime, &mut low).is_pending());
+            assert!(poll_next(&runtime, &mut high).is_pending());
+            run_spawned_tasks_until(&runtime, "eight reads requested", || reads.requested() == 8);
+
+            // Two finished splits of the low stream hold both of its permits.
+            reads.release(0);
+            reads.release(1);
+            run_spawned_tasks_until(&runtime, "the low stream decoded two splits", || {
+                reads.delivered() == [0, 1]
+            });
+
+            // The high stream decodes two splits with its own permits all the same.
+            reads.release(4);
+            reads.release(5);
+            run_spawned_tasks_until(&runtime, "the high stream decoded two splits", || {
+                reads.delivered() == [0, 1, 4, 5]
+            });
+
+            // One more read of each stream completes: every permit is held by a finished split,
+            // so neither split can decode.
+            reads.release(2);
+            reads.release(6);
+            settle_spawned_tasks(&runtime);
+            assert_eq!(reads.delivered(), [0, 1, 4, 5]);
+
+            // An output taken from the low stream lets the low stream's split decode, and not
+            // the high stream's.
+            let first = take_ready(&runtime, &mut low)?;
+            run_spawned_tasks_until(&runtime, "the low stream decoded a third split", || {
+                reads.delivered().len() == 5
+            });
+            assert_eq!(reads.delivered(), [0, 1, 2, 4, 5]);
+
+            reads.release_all();
+            let low = runtime.block_on_stream(low);
+            let mut low = collect_scan_values(iter::once(Ok(first)).chain(low))?;
+            low.sort_unstable();
+            assert_eq!(low, (0..4).collect::<Vec<i32>>());
+            let mut high = collect_scan_values(runtime.block_on_stream(high))?;
+            high.sort_unstable();
+            assert_eq!(high, (4..8).collect::<Vec<i32>>());
+            Ok(())
+        }
     }
 
     /// Counts the tasks a scan spawns, by kind, and runs them on a Tokio runtime.
