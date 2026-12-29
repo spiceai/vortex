@@ -335,9 +335,15 @@ impl LayoutReader for DictReader {
             } else {
                 self.values_array().map_err(VortexError::from).boxed()
             };
+        let full_count = self.layout.row_count();
         let all_values_referenced = self.layout.has_all_values_referenced();
         Ok(async move {
             let (values, codes) = try_join!(mark_pending_wait(values_eval), codes_eval)?;
+
+            // A range or mask can drop the only code referencing a value.
+            // Projection preserves order and never duplicates codes.
+            let all_values_referenced =
+                all_values_referenced && u64::try_from(codes.len()).ok() == Some(full_count);
 
             // SAFETY: Layout was validated at write time.
             //  * The codes dtype is guaranteed to be an integer type from the layout
@@ -384,6 +390,7 @@ mod tests {
     use vortex_array::arrays::Dict;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinArray;
+    use vortex_array::arrays::dict::DictArrayExt;
     use vortex_array::arrays::dict::DictArraySlotsExt;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
@@ -417,9 +424,11 @@ mod tests {
     use vortex_session::VortexSession;
 
     use super::DictReader;
+    use crate::Layout;
     use crate::LayoutId;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
+    use crate::layouts::dict::Dict as DictLayout;
     use crate::layouts::dict::reader::PUSHDOWN_ANNOTATION;
     use crate::layouts::dict::reader::split_expression_for_pushdown;
     use crate::layouts::dict::writer::DictLayoutOptions;
@@ -972,6 +981,45 @@ mod tests {
                 let (rows, permit) = split.await;
                 rows?;
                 drop(permit);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn dict_projection_preserves_coverage_only_for_all_rows() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = session_with_handle(handle);
+            let source = VarBinArray::from_iter(
+                (0..64)
+                    .flat_map(|_| ["alpha", "beta", "gamma", "delta"])
+                    .map(Some),
+                DType::Utf8(Nullability::NonNullable),
+            )
+            .into_array();
+            let (layout, segments) = write_dict_layout(source, &session).await;
+            let children = layout.children()?;
+            let layout = Layout::<DictLayout>::new_with_all_values_referenced(
+                Arc::clone(&children[0]),
+                Arc::clone(&children[1]),
+                true,
+            )
+            .into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+            let expr = root().bind(reader.dtype())?;
+            let full = reader.projection_evaluation(&(0..256), &expr, MaskFuture::new_true(256))?;
+            let selected = Mask::from_iter((0..256).map(|i| i % 4 == 0));
+            let part =
+                reader.projection_evaluation(&(0..256), &expr, MaskFuture::ready(selected))?;
+            let range = reader.projection_evaluation(&(1..3), &expr, MaskFuture::new_true(2))?;
+            let (full, part, range) = futures::try_join!(full, part, range)?;
+            for (result, expected) in [(full, true), (part, false), (range, false)] {
+                let dict = result
+                    .as_opt::<Dict>()
+                    .vortex_expect("projection returns Dict");
+                assert_eq!(dict.has_all_values_referenced(), expected);
+                dict.validate_all_values_referenced(&mut session.create_execution_ctx())?;
             }
             Ok(())
         })
