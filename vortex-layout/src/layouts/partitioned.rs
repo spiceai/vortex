@@ -100,6 +100,27 @@ impl<P: Send + Sync + 'static> PartitionedEval<P> {
         array_fn: impl Fn(&P, &BoundExpression, MaskFuture) -> VortexResult<ArrayFuture>,
         session: VortexSession,
     ) -> VortexResult<MaskFuture> {
+        // A selection can be sparse over the split but dense in a single
+        // chunk. Use the projection path for every partition, even boolean
+        // ones, so that the same rows reach the root in the same order.
+        // Build just one evaluation per partition while the mask is pending.
+        if mask.peek().is_some_and(Mask::all_false) {
+            return Ok(mask);
+        }
+        if !mask.peek().is_some_and(Mask::all_true) {
+            let projected = self.into_array_future(mask.clone(), array_fn)?;
+            return Ok(MaskFuture::new(mask.len(), async move {
+                let mask = mask.await?;
+                if mask.all_false() {
+                    return Ok(mask);
+                }
+                let array = projected.await?;
+                let mut ctx = session.create_execution_ctx();
+                let result = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
+                Ok(mask.intersect_by_rank(&result))
+            }));
+        }
+
         // Construct evaluations for each child.
         let field_evals: Vec<_> = self
             .expr

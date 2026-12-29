@@ -394,9 +394,10 @@ mod tests {
         Nullability::NonNullable,
     ))]
     fn zone_maps_hold_no_variant_state(#[case] dtype: DType) {
-        let session = SESSION.clone().with::<LayoutSession>();
+        let session = VortexSession::empty().with::<LayoutSession>();
         let accumulator =
             AggregateStatsAccumulator::new(&dtype, &default_zoned_aggregate_fns(&dtype, &session));
+        assert!(!accumulator.aggregate_fns().is_empty());
         for aggregate_fn in accumulator.aggregate_fns().iter() {
             let state = aggregate_state_dtype(&dtype, aggregate_fn).vortex_expect("kept state");
             assert!(!contains_variant(&state), "{aggregate_fn} keeps a variant");
