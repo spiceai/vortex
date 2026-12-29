@@ -97,6 +97,10 @@ and the workspace manifest. The file-read driver's tests use Tokio's channel thr
 `vortex_io::runtime::oneshot`. The Vortex lockfile contains zero packages named `oneshot`,
 which resolves the remaining audit for that crate. [Spice.ai #12551](https://github.com/spiceai/spiceai/issues/12551)
 
+The `cargo deny check bans` job rejects the standalone `oneshot` package as a direct or
+transitive dependency. The check inherits the existing `lance` benchmark exclusion in
+`deny.toml`.
+
 ## Unlanded work
 
 These branches carry changes that exist on no shipping branch. Each should be landed or
