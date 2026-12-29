@@ -3,15 +3,11 @@
 
 //! Reusing scheme decisions across the chunks of one column.
 //!
-//! A port to 0.93 of upstream vortex-data/vortex#13439 (stacked on #13435): a stateful compressor
-//! learns, at every cascade node, the scheme that last won there and the ratio it achieved. The
+//! A stateful compressor learns, at every cascade node, the scheme that last won there and the ratio it achieved. The
 //! next chunk replays that scheme at the node instead of searching, and keeps the replay while its
 //! ratio stays within a deviation of the baseline and the node has not replayed `challenge_after`
 //! times in a row. Otherwise it searches afresh and keeps the smaller of the two outputs. Children
 //! learn independently, so a drifting child is searched again while its parent keeps replaying.
-//!
-//! Upstream also keeps per-scheme state (trained FSST symbol tables) in the same tree. 0.93's
-//! [`Scheme`](crate::scheme::Scheme) trait has no state API, so this port keeps decisions only.
 
 use std::sync::Arc;
 
@@ -336,7 +332,7 @@ impl NodeRecorder {
         let mut plan = NodePlan::default();
         if let NodeDecision::Scheme(id) = decision {
             for ((owner, index), child) in recording.children {
-                if owner != id {
+                if owner != id && owner != ROOT_SCHEME_ID {
                     continue;
                 }
                 if let Some(child) = Arc::into_inner(child) {
@@ -362,9 +358,7 @@ impl NodeRecorder {
     /// Consumes this recorder after traversal completes.
     pub(crate) fn into_recorded(self) -> NodePlan {
         let recording = self.recorded.into_inner();
-        // A node can both choose a scheme and hold structural children of its own: an
-        // extension array is compressed through a scheme and through its storage, and the
-        // smaller wins. Keep both, so the storage replays too.
+        // Structural children start fresh cascade chains but share this position's history.
         let (mut plan, explicit) = match recording.explicit {
             Some(explicit) => (explicit, true),
             None => (NodePlan::default(), false),

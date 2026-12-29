@@ -3,7 +3,7 @@
 
 //! Stateful per-column compression with deterministic concurrent snapshots.
 //!
-//! Ported from upstream vortex-data/vortex#13439. Chunks of a window compress concurrently
+//! Chunks of a window compress concurrently
 //! against one immutable snapshot of the learned decisions, and their updates are committed in
 //! chunk order, so the output depends only on the input and not on thread scheduling.
 

@@ -24,7 +24,6 @@ test = false
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
-custom-labels = { workspace = true }
 datafusion = { workspace = true, features = [
     "parquet",
     "datetime_expressions",
@@ -43,13 +42,16 @@ opentelemetry_sdk.workspace = true
 parking_lot = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 url = { workspace = true }
-vortex = { workspace = true, features = ["object_store", "files", "tokio"] }
+vortex = { workspace = true, features = ["custom-labels", "object_store", "files", "tokio"] }
 vortex-arrow = { workspace = true }
 vortex-bench = { workspace = true }
 vortex-datafusion = { workspace = true }
 vortex-metrics = { workspace = true }
 
-[build-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+custom-labels = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.build-dependencies]
 custom-labels = { workspace = true }
 
 [lints]

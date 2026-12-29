@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+// Converts binary views into a contiguous Arrow values buffer on the GPU.
+//
+// The kernels validate view references and emit row lengths for the scan, then gather the
+// payload bytes using the resulting offsets.
+
 #include "config.cuh"
 
 #include <limits.h>
@@ -73,23 +78,6 @@ __device__ void init_scan_device(const BinaryView *const __restrict views,
         }
 
         scan[idx] = static_cast<int32_t>(size);
-    }
-}
-
-// Detect i32 overflow of the CUB exclusive-sum offsets by checking signs. init_scan rejects
-// per-row sizes above i32::MAX, so consecutive true prefix sums differ by less than 2^31 and the
-// first overflowing prefix lands in [2^31, 2^32), which wraps to a negative offset in the scan
-// output. No negative offset therefore proves no prefix overflowed.
-__device__ void
-validate_offsets_device(const int32_t *const __restrict offsets, uint32_t *const status, uint64_t scan_len) {
-    const uint64_t elements_per_block = blockDim.x * ELEMENTS_PER_THREAD;
-    const uint64_t block_start = blockIdx.x * elements_per_block;
-    const uint64_t block_stop = min(block_start + elements_per_block, scan_len);
-
-    for (uint64_t idx = block_start + threadIdx.x; idx < block_stop; idx += blockDim.x) {
-        if (offsets[idx] < 0) {
-            atomicMax(status, 2u);
-        }
     }
 }
 
@@ -193,7 +181,7 @@ __device__ void gather_device(const BinaryView *const __restrict views,
 
 } // namespace
 
-// Fill the CUB scan input with per-row binary lengths plus a final zero sentinel. A null validity
+// Fill the scan input with per-row binary lengths plus a final zero sentinel. A null validity
 // pointer marks an all-valid array.
 extern "C" __global__ void arrow_binary_init_scan(const BinaryView *const views,
                                                   const uint8_t *const validity,
@@ -203,12 +191,6 @@ extern "C" __global__ void arrow_binary_init_scan(const BinaryView *const views,
                                                   uint64_t data_buffer_count,
                                                   uint64_t len) {
     init_scan_device(views, validity, data_buffer_lens, scan, status, data_buffer_count, len);
-}
-
-// Check that the scanned Arrow Binary offsets never overflowed the i32 range.
-extern "C" __global__ void
-arrow_binary_validate_offsets(const int32_t *const offsets, uint32_t *const status, uint64_t scan_len) {
-    validate_offsets_device(offsets, status, scan_len);
 }
 
 // Gather inline and referenced BinaryView payloads into Arrow Binary's contiguous values buffer.

@@ -108,8 +108,8 @@ the additional v2 wire format.[^decimal-availability]
 
 The rows compare the implementations before and after multi-child support was added. The vertical
 arrow marks that implementation change, while the horizontal arrows show writing and reading.
-Although v2 also accepts a single child, the serializer chooses v1 for that shape. Each child is
-itself a serialized array with its own wire ID.
+V1 stores one child, and v2 requires at least one lower part alongside the most significant
+part. Each child is itself a serialized array with its own wire ID.
 ```
 
 For a single-child array, the serializer reuses the child and writes v1 metadata without
@@ -137,9 +137,10 @@ particular, a custom edition that permits only the v2 decimal ID cannot write th
 through this serializer, which selects v1.
 
 This policy preserves compatibility with readers of the earlier wire format when the existing
-representation allows it. If compatibility requires a different encoding of the same values, the
-write path must arrange recompression before serialization or fail. Selecting an edition does not
-perform that conversion automatically.
+representation allows it. When a non-canonical encoding would emit a forbidden wire ID, flat layout
+serialization probes its wire ID first and falls back to write-time rewrites or single-step
+execution until a permitted representation is reached. If compatibility requires a different
+canonical encoding, layout, extension dtype, or aggregate function, the write fails.
 
 ## Write and read checks
 
@@ -194,8 +195,9 @@ component. A frozen edition gives that inventory a stable name and records a lib
 supports all its members. New formats require a later edition, leaving the earlier target available
 to writers targeting older versions.
 
-An _edition family_ groups editions for related components. Membership is cumulative within a
-family: each later edition includes all earlier members.
+An _edition family_ groups editions for related components. In a dated family, each later edition
+includes all earlier members. A rolling family such as `preview` or `unstable` has one undated
+edition whose membership can change between releases.
 
 The `core` family covers the default writer's formats, while optional features have independent
 families. A writer can select one `core` edition and one `tensor` edition, for example, and use the
@@ -234,6 +236,21 @@ format, and reader version.
 6. **Recorded reader requirements are sound.** Each recorded origin version supplies readers for
    every member of the edition, but applications must register those implementations to use them.
 
+The `core` editions frozen before these rules were checked have known exceptions. The recorded
+minimum of `core2025.06.0` was corrected once, from `0.40.0` to `0.42.0`. Some files that the
+current writer produces under earlier frozen `core` editions cannot be read identically by the
+recorded minimum version:
+
+- Writer-side wire-format incompatibilities under `core2025.*`: FSST's 3-buffer format, RunEnd over
+  `utf8`, BitPacked's `patch_chunk_offsets` child, narrow DecimalByteParts MSP storage, Pco format
+  v4, Zstd null-skipping lengths, and Struct validity-child ordering.
+- Old-reader Arrow-export and canonicalization bugs: timezone-aware timestamps (`0.36.0`, `0.42.0`),
+  `i256` decimals and sparse `utf8` (`0.36.0`), and `keys_sorted` metadata dropped during Arrow
+  export (`0.85.0` for `core2026.08.2`/`core2026.08.3`).
+
+`vortex-test/compat-gen/accepted-edition-failures.json` lists the grandfathered exceptions, and the
+compatibility check fails if a new one appears or a listed one starts passing.
+
 Together, these rules establish the relationship:
 
 ```text
@@ -254,7 +271,8 @@ indefinitely. Drafts have no recorded minimum version or frozen guarantee, and t
 change or be removed. A format intended for `core` can progress to `preview` for broader testing,
 then to `core` for default use. Promotion preserves its wire ID and interpretation. The
 [registry instructions](editions.md#format-testing-and-promotion) cover promotion, freezing, and
-recording the minimum version.
+recording the minimum version. Before a format is promoted, its contract should follow the
+[wire contract guidelines](wire-contracts.md) so later versions can extend it safely.
 
 ## Compression
 
@@ -276,5 +294,5 @@ writer that enforces editions writes multi-child decimal arrays only when a sele
 permits it.
 
 [^decimal-availability]:
-    No frozen edition currently permits the multi-child format. The
-    [compression section](#compression) describes what the default compressor produces today.
+    Enable `preview` to write the multi-child format. See the
+    [compression section](#compression) for how the default compressor selects a format.

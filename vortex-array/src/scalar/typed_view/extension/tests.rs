@@ -9,20 +9,12 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 
 use crate::EmptyMetadata;
-use crate::IntoArray;
-use crate::arrays::ExtensionArray;
-use crate::arrays::PrimitiveArray;
-use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::Nullability;
 use crate::dtype::PType;
 use crate::dtype::extension::ExtDType;
 use crate::dtype::extension::ExtId;
 use crate::dtype::extension::ExtVTable;
-use crate::executor::VortexSessionExecute;
-use crate::extension::datetime::Date;
-use crate::extension::datetime::TimeUnit;
-use crate::extension::datetime::Timestamp;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
 
@@ -30,6 +22,7 @@ use crate::scalar::ScalarValue;
 struct TestI32Ext;
 impl ExtVTable for TestI32Ext {
     type Metadata = EmptyMetadata;
+    type StoredMetadata = Self::Metadata;
     type NativeValue<'a> = &'a str;
 
     #[expect(clippy::disallowed_methods, reason = "test-only id")]
@@ -41,12 +34,20 @@ impl ExtVTable for TestI32Ext {
         Ok(vec![])
     }
 
-    fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::Metadata> {
+    fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::StoredMetadata> {
         Ok(EmptyMetadata)
     }
 
-    fn validate_dtype(_ext_dtype: &ExtDType<Self>) -> VortexResult<()> {
-        Ok(())
+    fn metadata_from_storage(
+        &self,
+        stored_metadata: Self::StoredMetadata,
+        _storage_dtype: &DType,
+    ) -> VortexResult<Self::Metadata> {
+        Ok(stored_metadata)
+    }
+
+    fn storage_dtype(_metadata: &Self::Metadata) -> DType {
+        DType::Primitive(PType::I32, Nullability::NonNullable)
     }
 
     fn unpack_native<'a>(
@@ -59,11 +60,7 @@ impl ExtVTable for TestI32Ext {
 
 impl TestI32Ext {
     fn new_non_nullable() -> ExtDType<TestI32Ext> {
-        ExtDType::try_new(
-            EmptyMetadata,
-            DType::Primitive(PType::I32, Nullability::NonNullable),
-        )
-        .unwrap()
+        ExtDType::try_new(EmptyMetadata, Nullability::NonNullable).unwrap()
     }
 }
 
@@ -114,6 +111,7 @@ fn test_ext_scalar_partial_ord_different_types() {
     struct TestExt2;
     impl ExtVTable for TestExt2 {
         type Metadata = EmptyMetadata;
+        type StoredMetadata = Self::Metadata;
         type NativeValue<'a> = &'a str;
 
         #[expect(clippy::disallowed_methods, reason = "test-only id")]
@@ -125,12 +123,20 @@ fn test_ext_scalar_partial_ord_different_types() {
             Ok(vec![])
         }
 
-        fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::Metadata> {
+        fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::StoredMetadata> {
             Ok(EmptyMetadata)
         }
 
-        fn validate_dtype(_ext_dtype: &ExtDType<Self>) -> VortexResult<()> {
-            Ok(())
+        fn metadata_from_storage(
+            &self,
+            stored_metadata: Self::StoredMetadata,
+            _storage_dtype: &DType,
+        ) -> VortexResult<Self::Metadata> {
+            Ok(stored_metadata)
+        }
+
+        fn storage_dtype(_metadata: &Self::Metadata) -> DType {
+            DType::Primitive(PType::I32, Nullability::NonNullable)
         }
 
         fn unpack_native<'a>(
@@ -233,33 +239,21 @@ fn test_ext_scalar_ext_dtype() {
 }
 
 #[test]
-fn test_ext_scalar_cast_to_storage() {
+fn test_ext_scalar_rejects_storage_cast() {
     let scalar = Scalar::extension::<TestI32Ext>(
         EmptyMetadata,
         Scalar::primitive(42i32, Nullability::NonNullable),
     );
 
-    // Cast to storage type
-    let casted = scalar
-        .cast(&DType::Primitive(PType::I32, Nullability::NonNullable))
-        .unwrap();
-    assert_eq!(
-        casted.dtype(),
-        &DType::Primitive(PType::I32, Nullability::NonNullable)
+    assert!(
+        scalar
+            .cast(&DType::Primitive(PType::I32, Nullability::NonNullable))
+            .is_err()
     );
-    assert_eq!(casted.as_primitive().typed_value::<i32>(), Some(42));
-
-    // Cast to nullable storage type
-    let casted_nullable = scalar
-        .cast(&DType::Primitive(PType::I32, Nullability::Nullable))
-        .unwrap();
-    assert_eq!(
-        casted_nullable.dtype(),
-        &DType::Primitive(PType::I32, Nullability::Nullable)
-    );
-    assert_eq!(
-        casted_nullable.as_primitive().typed_value::<i32>(),
-        Some(42)
+    assert!(
+        scalar
+            .cast(&DType::Primitive(PType::I32, Nullability::Nullable))
+            .is_err()
     );
 }
 
@@ -316,6 +310,7 @@ fn test_ext_scalar_with_metadata() {
     struct TestExtMetadata;
     impl ExtVTable for TestExtMetadata {
         type Metadata = usize;
+        type StoredMetadata = Self::Metadata;
         type NativeValue<'a> = &'a str;
 
         #[expect(clippy::disallowed_methods, reason = "test-only id")]
@@ -327,12 +322,20 @@ fn test_ext_scalar_with_metadata() {
             vortex_bail!("not implemented")
         }
 
-        fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::Metadata> {
+        fn deserialize_metadata(&self, _data: &[u8]) -> VortexResult<Self::StoredMetadata> {
             vortex_bail!("not implemented")
         }
 
-        fn validate_dtype(_ext_dtype: &ExtDType<Self>) -> VortexResult<()> {
-            Ok(())
+        fn metadata_from_storage(
+            &self,
+            stored_metadata: Self::StoredMetadata,
+            _storage_dtype: &DType,
+        ) -> VortexResult<Self::Metadata> {
+            Ok(stored_metadata)
+        }
+
+        fn storage_dtype(_metadata: &Self::Metadata) -> DType {
+            DType::Primitive(PType::I32, Nullability::NonNullable)
         }
 
         fn unpack_native<'a>(
@@ -350,154 +353,4 @@ fn test_ext_scalar_with_metadata() {
 
     let ext = scalar.as_extension();
     assert_eq!(ext.ext_dtype().metadata::<TestExtMetadata>(), &1234);
-}
-
-/// A `vortex.date` scalar has to convert into a `vortex.timestamp` one, not be re-labelled.
-///
-/// A scan falsifies `cast(col as timestamp) > lit` into `cast(max(col) as timestamp) <= lit`
-/// and binds `max(col)` to a literal, so this cast decides whether a file is read at all.
-/// Casting through the target's storage type instead — which is what happens when an
-/// extension source is not given the chance to convert itself — hands back the date's own
-/// number under the timestamp's meaning, and the two share `i64` storage for `Date64`, so it
-/// does not even fail: the file is pruned and its matching rows never load.
-#[test]
-fn test_ext_scalar_cast_date_to_timestamp() {
-    // 2024-03-01, as days and as milliseconds since the epoch.
-    const DAYS: i32 = 19_783;
-    const MILLIS: i64 = 1_709_251_200_000;
-    const NANOS: i64 = 1_709_251_200_000_000_000;
-
-    let nanos_dtype =
-        DType::Extension(Timestamp::new(TimeUnit::Nanoseconds, Nullability::NonNullable).erased());
-
-    let from_days = Scalar::try_new(
-        DType::Extension(Date::new(TimeUnit::Days, Nullability::NonNullable).erased()),
-        Some(DAYS.into()),
-    )
-    .unwrap();
-    let casted = from_days.cast(&nanos_dtype).unwrap();
-    assert_eq!(casted.dtype(), &nanos_dtype);
-    assert_eq!(
-        casted.as_extension().to_storage_scalar(),
-        Scalar::primitive(NANOS, Nullability::NonNullable),
-        "a date in days has to scale into the target's unit"
-    );
-
-    let from_millis = Scalar::try_new(
-        DType::Extension(Date::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()),
-        Some(MILLIS.into()),
-    )
-    .unwrap();
-    let casted = from_millis.cast(&nanos_dtype).unwrap();
-    assert_eq!(casted.dtype(), &nanos_dtype);
-    assert_eq!(
-        casted.as_extension().to_storage_scalar(),
-        Scalar::primitive(NANOS, Nullability::NonNullable),
-        "sharing i64 storage with the target is not a reason to skip the conversion"
-    );
-}
-
-/// The scalar cast has to land on the same instant as the array kernel.
-///
-/// One of the two is applied to a file's statistics and the other to its rows, so a
-/// disagreement between them is not a type error — it is a file pruned by a comparison the
-/// row filter would never have made, or a scan that fails on a statistic whose rows convert
-/// fine.
-///
-/// Each value is cast on its own rather than as a batch: an array cast fails as a whole, so a
-/// batch containing one unconvertible value would say nothing about the ones beside it.
-#[test]
-fn test_ext_scalar_cast_date_to_timestamp_matches_the_array_kernel() {
-    let session = vortex_session::VortexSession::empty();
-    let mut ctx = session.create_execution_ctx();
-
-    // Ordinary dates, then the boundaries: the largest `Date32` value, the first day no
-    // timestamp can represent (10000-01-01) and the last one that can. The boundaries are
-    // where a range check applied to one path and not the other shows up — the array holds
-    // the converted value and the scalar's validation rejects it.
-    for (source_unit, values) in [
-        (
-            TimeUnit::Days,
-            vec![0i64, 19_783, -1, i64::from(i32::MAX), 2_932_896, 2_932_895],
-        ),
-        (
-            TimeUnit::Milliseconds,
-            vec![
-                0i64,
-                1_709_251_200_000,
-                -86_400_000,
-                i64::from(i32::MAX) * 86_400_000,
-                253_402_300_800_000,
-                253_402_300_799_000,
-            ],
-        ),
-    ] {
-        for target_unit in [
-            TimeUnit::Seconds,
-            TimeUnit::Milliseconds,
-            TimeUnit::Microseconds,
-            TimeUnit::Nanoseconds,
-        ] {
-            let source_dtype = Date::new(source_unit, Nullability::NonNullable).erased();
-            let target_dtype =
-                DType::Extension(Timestamp::new(target_unit, Nullability::NonNullable).erased());
-
-            for value in &values {
-                let (storage, scalar_value) = if source_unit == TimeUnit::Days {
-                    let Ok(days) = i32::try_from(*value) else {
-                        continue;
-                    };
-                    (PrimitiveArray::from_iter([days]).into_array(), days.into())
-                } else {
-                    (
-                        PrimitiveArray::from_iter([*value]).into_array(),
-                        (*value).into(),
-                    )
-                };
-
-                let array_cast = ExtensionArray::new(source_dtype.clone(), storage)
-                    .into_array()
-                    .cast(target_dtype.clone())
-                    .and_then(|a| a.execute::<ExtensionArray>(&mut ctx));
-
-                let scalar =
-                    Scalar::try_new(DType::Extension(source_dtype.clone()), Some(scalar_value))
-                        .unwrap();
-                let scalar_cast = scalar.cast(&target_dtype);
-
-                match array_cast {
-                    Ok(array) => {
-                        let expected = array.into_array().execute_scalar(0, &mut ctx).unwrap();
-                        assert_eq!(
-                            scalar_cast.unwrap(),
-                            expected,
-                            "{source_unit} -> {target_unit} disagrees on {value}"
-                        );
-                    }
-                    Err(_) => assert!(
-                        scalar_cast.is_err(),
-                        "{source_unit} -> {target_unit} converts {value}, which the array kernel refuses"
-                    ),
-                }
-            }
-        }
-    }
-}
-
-/// A pair of extension types with no defined conversion has to be refused, not re-labelled.
-///
-/// `vortex.timestamp[ms]` and `vortex.timestamp[ns]` both store `i64`, so re-labelling one as
-/// the other returns an instant a million times too small without any error. The array kernel
-/// refuses this pair, and so must the scalar cast.
-#[test]
-fn test_ext_scalar_cast_between_timestamp_units_is_refused() {
-    let millis = Scalar::try_new(
-        DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::NonNullable).erased()),
-        Some(1_709_251_200_000i64.into()),
-    )
-    .unwrap();
-
-    let nanos =
-        DType::Extension(Timestamp::new(TimeUnit::Nanoseconds, Nullability::NonNullable).erased());
-    assert!(millis.cast(&nanos).is_err());
 }

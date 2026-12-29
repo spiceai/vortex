@@ -7,10 +7,10 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::builtins::ArrayBuiltins;
-use vortex_array::scalar_fn::fns::binary::CompareKernel;
-use vortex_array::scalar_fn::fns::binary::scalar_cmp;
-use vortex_array::scalar_fn::fns::operators::CompareOperator;
-use vortex_array::scalar_fn::fns::operators::Operator;
+use vortex_array::scalar_fn::builtin::compare::CompareKernel;
+use vortex_array::scalar_fn::builtin::compare::scalar_cmp;
+use vortex_array::scalar_fn::builtin::operators::CompareMode;
+use vortex_array::scalar_fn::builtin::operators::CompareOperator;
 use vortex_error::VortexResult;
 
 use crate::Sparse;
@@ -31,6 +31,10 @@ impl CompareKernel for Sparse {
         operator: CompareOperator,
         _ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
+        if !lhs.dtype().holds(operator.required_claim()) {
+            return Ok(None);
+        }
+
         let Some(rhs_scalar) = rhs.as_constant() else {
             return Ok(None);
         };
@@ -40,9 +44,10 @@ impl CompareKernel for Sparse {
 
         let new_patches = patches.map_values(|values| {
             let len = values.len();
-            values.binary(
+            values.compare(
                 ConstantArray::new(rhs_scalar.clone(), len).into_array(),
-                Operator::from(operator),
+                operator,
+                CompareMode::TOTAL_ORDER,
             )
         })?;
 
@@ -63,9 +68,14 @@ mod tests {
     use vortex_array::arrays::ConstantArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::builtins::ArrayBuiltins;
+    use vortex_array::dtype::DType;
+    use vortex_array::dtype::Nullability;
     use vortex_array::scalar::Scalar;
-    use vortex_array::scalar_fn::fns::operators::Operator;
+    use vortex_array::scalar_fn::builtin::compare::CompareKernel;
+    use vortex_array::scalar_fn::builtin::operators::CompareMode;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
     use crate::Sparse;
@@ -78,13 +88,37 @@ mod tests {
         session
     });
 
+    #[test]
+    fn test_sparse_kernel_declines_unclaimed_fill_comparison() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let fill = Scalar::null(DType::Variant(Nullability::Nullable));
+        let array = Sparse::try_new(
+            buffer![1u64].into_array(),
+            ConstantArray::new(fill.clone(), 1).into_array(),
+            2,
+            fill.clone(),
+            &mut ctx,
+        )?;
+        let rhs = ConstantArray::new(fill, 2).into_array();
+
+        let result = <Sparse as CompareKernel>::compare(
+            array.as_view(),
+            &rhs,
+            CompareOperator::Eq,
+            &mut ctx,
+        )?;
+        assert!(result.is_none());
+
+        Ok(())
+    }
+
     #[rstest]
-    #[case::eq_fill(Scalar::from(1i32), Operator::Eq)]
-    #[case::eq_patch(Scalar::from(10i32), Operator::Eq)]
-    #[case::gt(Scalar::from(5i32), Operator::Gt)]
-    #[case::lte(Scalar::from(10i32), Operator::Lte)]
-    #[case::neq(Scalar::from(1i32), Operator::NotEq)]
-    fn compare_matches_canonical(#[case] rhs: Scalar, #[case] op: Operator) {
+    #[case::eq_fill(Scalar::from(1i32), CompareOperator::Eq)]
+    #[case::eq_patch(Scalar::from(10i32), CompareOperator::Eq)]
+    #[case::gt(Scalar::from(5i32), CompareOperator::Gt)]
+    #[case::lte(Scalar::from(10i32), CompareOperator::Lte)]
+    #[case::neq(Scalar::from(1i32), CompareOperator::NotEq)]
+    fn compare_matches_canonical(#[case] rhs: Scalar, #[case] op: CompareOperator) {
         let mut ctx = SESSION.create_execution_ctx();
         let array: SparseArray = Sparse::try_new(
             buffer![1u64, 3, 5].into_array(),
@@ -99,13 +133,21 @@ mod tests {
 
         // Kernel path: compare pushes through the Sparse encoding.
         let kernel_bool = arr
-            .binary(ConstantArray::new(rhs.clone(), len).into_array(), op)
+            .compare(
+                ConstantArray::new(rhs.clone(), len).into_array(),
+                op,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
 
         // Baseline: canonicalize first, then compare on the PrimitiveArray.
         let canonical_input = arr.execute::<Canonical>(&mut ctx).unwrap().into_array();
         let canonical_bool = canonical_input
-            .binary(ConstantArray::new(rhs, len).into_array(), op)
+            .compare(
+                ConstantArray::new(rhs, len).into_array(),
+                op,
+                CompareMode::TOTAL_ORDER,
+            )
             .unwrap();
 
         assert_arrays_eq!(kernel_bool, canonical_bool, &mut ctx);

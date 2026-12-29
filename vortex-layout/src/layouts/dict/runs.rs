@@ -10,10 +10,12 @@ use futures::future::Shared;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::VortexSessionExecute;
-use vortex_array::expr::stats::Stat;
+use vortex_array::stats::Stat;
 use vortex_btrblocks::RunChoice;
 use vortex_btrblocks::RunCompressor;
 use vortex_error::VortexResult;
+use vortex_io::Backpressure;
+use vortex_io::BackpressureReservation;
 use vortex_io::runtime::Task;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_session::VortexSession;
@@ -32,6 +34,7 @@ type ChoiceFuture = Shared<BoxFuture<'static, Option<RunChoice>>>;
 pub(super) struct RunChoices {
     compressor: RunCompressor,
     session: VortexSession,
+    backpressure: Backpressure,
     next: usize,
     last: ChoiceFuture,
 }
@@ -43,17 +46,33 @@ pub(super) enum RunValues {
     /// Being compressed by a search on the CPU pool.
     Searching(Task<VortexResult<ArrayRef>>),
     /// To be compressed with the choice of an earlier run, once that run's search has made it.
-    Uncompressed(ArrayRef, RunCompressor, ChoiceFuture),
+    Uncompressed(
+        ArrayRef,
+        RunCompressor,
+        ChoiceFuture,
+        VortexSession,
+        Backpressure,
+    ),
 }
 
 impl RunChoices {
-    pub(super) fn new(compressor: RunCompressor, session: VortexSession) -> Self {
+    pub(super) fn new(
+        compressor: RunCompressor,
+        session: VortexSession,
+        backpressure: Backpressure,
+    ) -> Self {
         Self {
             compressor,
             session,
+            backpressure,
             next: 0,
             last: futures::future::ready(None).boxed().shared(),
         }
+    }
+
+    /// Count the pending values until the values writer takes the compressed chunk.
+    pub(super) fn reserve(&self, values: &ArrayRef) -> BackpressureReservation {
+        self.backpressure.reserve_pending(values.nbytes())
     }
 
     /// Takes the values of the column's next run, in column order. It never compresses them
@@ -61,15 +80,23 @@ impl RunChoices {
     pub(super) fn next_run(&mut self, values: ArrayRef) -> RunValues {
         let run = self.next;
         self.next += 1;
+        let backpressure = self.backpressure.clone();
         if !self.compressor.is_due(run) {
             let compressor = self.compressor.clone();
-            return RunValues::Uncompressed(values, compressor, self.last.clone());
+            return RunValues::Uncompressed(
+                values,
+                compressor,
+                self.last.clone(),
+                self.session.clone(),
+                backpressure,
+            );
         }
         let compressor = self.compressor.clone();
         let mut ctx = self.session.create_execution_ctx();
         let (chosen, choice) = oneshot::channel();
         let search = self.session.handle().spawn_cpu(move || {
-            let (compressed, choice) = compress(&compressor, &values, None, &mut ctx)?;
+            let (compressed, choice) =
+                compress(&compressor, &values, None, &backpressure, &mut ctx)?;
             // The runs after this one may all have been dropped.
             drop(chosen.send(choice));
             Ok(compressed)
@@ -91,18 +118,23 @@ impl RunChoices {
 
 impl RunValues {
     /// Compresses the values if that is still to be done.
-    pub(super) async fn compress(self, session: &VortexSession) -> VortexResult<ArrayRef> {
+    pub(super) async fn compress(self) -> VortexResult<ArrayRef> {
         match self {
             Self::Ready(values) => values,
             Self::Searching(search) => search.await,
-            Self::Uncompressed(values, compressor, choice) => {
+            Self::Uncompressed(values, compressor, choice, session, backpressure) => {
                 let choice = choice.await;
                 let mut ctx = session.create_execution_ctx();
                 session
                     .handle()
                     .spawn_cpu(move || {
-                        let (compressed, _) =
-                            compress(&compressor, &values, choice.as_ref(), &mut ctx)?;
+                        let (compressed, _) = compress(
+                            &compressor,
+                            &values,
+                            choice.as_ref(),
+                            &backpressure,
+                            &mut ctx,
+                        )?;
                         Ok(compressed)
                     })
                     .await
@@ -115,11 +147,14 @@ fn compress(
     compressor: &RunCompressor,
     values: &ArrayRef,
     choice: Option<&RunChoice>,
+    backpressure: &Backpressure,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ArrayRef, Option<RunChoice>)> {
     let stats: Vec<Stat> = Stat::all().collect();
-    compute_chunk_stats(values, &stats, ctx)?;
-    compressor.compress(values, choice, ctx)
+    let size = compute_chunk_stats(values, &stats, ctx)?;
+    let (compressed, choice) = compressor.compress(values, choice, ctx)?;
+    backpressure.record_ratio(size, compressed.nbytes());
+    Ok((compressed, choice))
 }
 
 #[cfg(test)]
@@ -229,7 +264,7 @@ mod tests {
         let session = session_on(&pool);
         let compressor = run_compressor(&session);
         let mut ctx = session.create_execution_ctx();
-        let mut choices = RunChoices::new(compressor.clone(), session);
+        let mut choices = RunChoices::new(compressor.clone(), session, Backpressure::new());
         let mut last = String::new();
         for run in 0..40_u32 {
             let values = values_of(run);
@@ -244,7 +279,7 @@ mod tests {
                         last = own;
                     }
                 }
-                RunValues::Uncompressed(_, _, choice) => {
+                RunValues::Uncompressed(_, _, choice, ..) => {
                     assert_ne!(run % 9, 0, "run {run}");
                     assert_eq!(format!("{:?}", block_on(choice)), last, "run {run}");
                 }
@@ -265,7 +300,7 @@ mod tests {
         let session = session_on(&executor);
         let compressor = run_compressor(&session);
         let mut ctx = session.create_execution_ctx();
-        let mut choices = RunChoices::new(compressor.clone(), session.clone());
+        let mut choices = RunChoices::new(compressor.clone(), session, Backpressure::new());
 
         pool.hold();
         let runs: Vec<(ArrayRef, RunValues)> = (0..27_u32)
@@ -283,14 +318,14 @@ mod tests {
             if run % 9 == 0 && run != 18 {
                 searched = format!("{:?}", compressor.compress(&values, None, &mut ctx)?.1);
             }
-            if let RunValues::Uncompressed(_, _, choice) = &run_values {
+            if let RunValues::Uncompressed(_, _, choice, ..) = &run_values {
                 assert_eq!(
                     format!("{:?}", block_on(choice.clone())),
                     searched,
                     "run {run}"
                 );
             }
-            let compressed = block_on(run_values.compress(&session))?;
+            let compressed = block_on(run_values.compress())?;
             assert_arrays_eq!(compressed, values, &mut ctx);
         }
         Ok(())
@@ -313,7 +348,11 @@ mod tests {
         let pool = Arc::new(CpuPool::default());
         let executor: Arc<dyn Executor> = Arc::<CpuPool>::clone(&pool);
         let session = session_on(&executor);
-        let mut choices = RunChoices::new(run_compressor(&session), session.clone());
+        let mut choices = RunChoices::new(
+            run_compressor(&session),
+            session.clone(),
+            Backpressure::new(),
+        );
 
         pool.hold();
         let RunValues::Searching(search) = choices.next_run(values_of(0)) else {
@@ -326,7 +365,7 @@ mod tests {
         let woken = Arc::new(WokenFlag::default());
         let waker = futures::task::waker(Arc::clone(&woken));
         let mut cx = std::task::Context::from_waker(&waker);
-        let mut follower = Box::pin(follower.compress(&session));
+        let mut follower = Box::pin(follower.compress());
         // The search is held, so the run after it cannot compress yet.
         assert!(follower.poll_unpin(&mut cx).is_pending());
         assert!(!woken.0.load(Ordering::SeqCst));

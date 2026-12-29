@@ -11,13 +11,13 @@ use vortex::aggregate_fn::Accumulator;
 use vortex::aggregate_fn::DynAccumulator;
 use vortex::aggregate_fn::EmptyOptions as AggregateEmptyOptions;
 use vortex::aggregate_fn::NumericalAggregateOpts;
-use vortex::aggregate_fn::combined::PairOptions;
-use vortex::aggregate_fn::fns::count::Count;
-use vortex::aggregate_fn::fns::first::First;
-use vortex::aggregate_fn::fns::max::Max;
-use vortex::aggregate_fn::fns::mean::Mean;
-use vortex::aggregate_fn::fns::min::Min;
-use vortex::aggregate_fn::fns::sum_v2::SumV2;
+use vortex::aggregates::combined::PairOptions;
+use vortex::aggregates::count::Count;
+use vortex::aggregates::first::First;
+use vortex::aggregates::max::Max;
+use vortex::aggregates::mean::Mean;
+use vortex::aggregates::min::Min;
+use vortex::aggregates::sum_v2::SumV2;
 use vortex::dtype::DType;
 use vortex::dtype::Nullability;
 use vortex::dtype::PType;
@@ -27,31 +27,36 @@ use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_ensure_eq;
 use vortex::expr::Expression;
+use vortex::expr::ScalarFnExprExt;
+use vortex::expr::and;
 use vortex::expr::and_collect;
 use vortex::expr::byte_length;
 use vortex::expr::cast;
 use vortex::expr::col;
+use vortex::expr::convert_time_zone;
 use vortex::expr::get_item;
-use vortex::expr::in_list_of;
+use vortex::expr::in_list_of_with_mode;
 use vortex::expr::is_not_null;
 use vortex::expr::is_null;
 use vortex::expr::list_length;
 use vortex::expr::lit;
 use vortex::expr::not;
+use vortex::expr::or;
 use vortex::expr::or_collect;
 use vortex::expr::root;
+use vortex::extension::datetime::AnyTemporal;
+use vortex::extension::datetime::TemporalMetadata;
+use vortex::functions::between::Between;
+use vortex::functions::between::BetweenOptions;
+use vortex::functions::between::StrictComparison;
+use vortex::functions::like::Like;
+use vortex::functions::like::LikeOptions;
 use vortex::layout::layouts::row_idx::row_idx;
 use vortex::scalar::Scalar;
 use vortex::scalar_fn::EmptyOptions as ScalarEmptyOptions;
-use vortex::scalar_fn::ScalarFnVTableExt;
-use vortex::scalar_fn::fns::between::Between;
-use vortex::scalar_fn::fns::between::BetweenOptions;
-use vortex::scalar_fn::fns::between::StrictComparison;
-use vortex::scalar_fn::fns::binary::Binary;
-use vortex::scalar_fn::fns::like::Like;
-use vortex::scalar_fn::fns::like::LikeOptions;
-use vortex::scalar_fn::fns::literal::Literal;
-use vortex::scalar_fn::fns::operators::Operator;
+use vortex::scalar_fn::builtin::compare::Compare;
+use vortex::scalar_fn::builtin::literal::Literal;
+use vortex::scalar_fn::builtin::operators::CompareOperator;
 use vortex_spatial::extension::LineString;
 use vortex_spatial::extension::MultiLineString;
 use vortex_spatial::extension::MultiPoint;
@@ -65,6 +70,9 @@ use vortex_spatial::scalar_fn::distance::SpatialDistance;
 use vortex_spatial::scalar_fn::intersects::SpatialIntersects;
 
 use crate::SESSION;
+use crate::convert::compare::between_with_mode;
+use crate::convert::compare::compare;
+use crate::convert::compare::compare_mode;
 use crate::convert::dtype::FromLogicalType;
 use crate::convert::table_filter::dynamic_filter_expr;
 use crate::cpp::DUCKDB_TYPE;
@@ -155,6 +163,27 @@ struct ConvertCtx<'a> {
     col_sub: Option<&'a Expression>,
     /// The scan's fields, when known.
     fields: Option<&'a [DuckdbField]>,
+    /// The dtype of the scan scope that converted expressions bind against.
+    scope_dtype: &'a DType,
+}
+
+pub(super) fn normalize_time_zone(expr: Expression, scope_dtype: &DType) -> Expression {
+    let Ok(dtype) = expr.return_dtype(scope_dtype) else {
+        return expr;
+    };
+
+    let Some(TemporalMetadata::Timestamp(_, Some(tz))) = dtype
+        .as_extension_opt()
+        .and_then(|ext| ext.metadata_opt::<AnyTemporal>())
+    else {
+        return expr;
+    };
+
+    if tz.as_ref() == "UTC" {
+        return expr;
+    }
+
+    convert_time_zone(expr, "UTC")
 }
 
 /// Whether `name` is a non-nullable native geometry column of the scan. The pushed spatial kernels
@@ -187,14 +216,14 @@ fn spatial_operand(value: &ExpressionRef, ctx: ConvertCtx<'_>) -> VortexResult<O
             let DType::Extension(ext_dtype) = scalar.dtype() else {
                 return Ok(None);
             };
-            if !ext_dtype.is::<WellKnownBinary>() {
-                return Ok(None);
-            }
-            let storage = scalar.as_extension().to_storage_scalar();
-            let Some(buf) = storage.as_binary_opt().and_then(|b| b.value()) else {
+            let Some(wkb_metadata) = ext_dtype.metadata_opt::<WellKnownBinary>() else {
                 return Ok(None);
             };
-            Ok(native_geometry_scalar_from_wkb(buf.as_slice(), &SESSION)?.map(lit))
+            let Some(value) = scalar.value() else {
+                return Ok(None);
+            };
+            let bytes = value.as_binary().as_slice();
+            Ok(native_geometry_scalar_from_wkb(bytes, wkb_metadata.get_crs(), &SESSION)?.map(lit))
         }
         Some(BoundColumnRef(col_ref))
             if is_native_spatial_column(ctx.fields, col_ref.name.as_ref()) =>
@@ -239,7 +268,10 @@ fn try_from_spatial_function(
                 return Ok(None);
             };
             let spatial_distance = SpatialDistance.new_expr(ScalarEmptyOptions, operands);
-            Binary.new_expr(Operator::Lte, [spatial_distance, lit(distance)])
+            Compare.new_expr(
+                CompareOperator::Lte.into(),
+                [spatial_distance, lit(distance)],
+            )
         }
         "st_distance" => {
             if children.len() != 2 {
@@ -318,7 +350,7 @@ fn try_from_bound_function(
             let Some(field) = from_bound_str(children[1]) else {
                 return unsupported_struct_access(ctx, "struct_extract with a non-string key");
             };
-            get_item(field, child)
+            normalize_time_zone(get_item(field, child), ctx.scope_dtype)
         }
         "struct_extract_at" => return unsupported_struct_access(ctx, "struct_extract_at"),
         like @ ("~~" | "!~~") => {
@@ -393,12 +425,14 @@ fn try_from_bound_function(
 pub fn try_from_bound_expression(
     value: &ExpressionRef,
     fields: &[DuckdbField],
+    scope_dtype: &DType,
 ) -> VortexResult<Option<Expression>> {
     try_from_expression_inner(
         value,
         ConvertCtx {
             col_sub: None,
             fields: Some(fields),
+            scope_dtype,
         },
     )
 }
@@ -406,6 +440,7 @@ pub fn try_from_bound_expression(
 pub(super) fn try_from_bound_expression_with_col_sub(
     value: &ExpressionRef,
     col_sub: &Expression,
+    scope_dtype: &DType,
 ) -> VortexResult<Option<Expression>> {
     // No fields: scan-time table filters never carry spatial functions, because
     // `can_push_expression` refuses them.
@@ -414,6 +449,7 @@ pub(super) fn try_from_bound_expression_with_col_sub(
         ConvertCtx {
             col_sub: Some(col_sub),
             fields: None,
+            scope_dtype,
         },
     )
 }
@@ -423,15 +459,25 @@ fn is_supported_length_alias(func: &BoundFunction) -> bool {
     children.len() == 1 && returns_a_list(children[0])
 }
 
-// We limit casting to Primitive types, because some conversions yield an error
-// like vortex.date[days](i32) -> vortex.timestamp[µs](i64?). However, when we
-// push down the cast, we don't have access to column's dtype, so we need to
-// be overly restrictive.
-// TODO(myrrc) change after https://github.com/vortex-data/vortex/issues/8570
-// is resolved
-//
-// We also don't push floats and doubles because Vortex truncates to zero and
-// Duckdb rounds the result
+/// Lower `IS NOT DISTINCT FROM`, which unlike `=` is never NULL.
+///
+/// The equality compares operands of `dtype` with the float semantics of DuckDB.
+fn not_distinct_from(dtype: &DType, left: Expression, right: Expression) -> Expression {
+    // TODO(ayush): use NULL-safe equality once `eq` has a mode for it.
+    let both_null = and(is_null(left.clone()), is_null(right.clone()));
+    let both_equal = and(
+        and(is_not_null(left.clone()), is_not_null(right.clone())),
+        compare(CompareOperator::Eq, dtype, left, right),
+    );
+    or(both_null, both_equal)
+}
+
+// DuckDB can truncate a timestamp from nanoseconds to microseconds. Vortex requires an explicit
+// rounding mode for that conversion, and this check has only the DuckDB types. DuckDB and Vortex
+// also round casts from floats to integers differently.
+// TODO(connor): Send extension literals from the DuckDB and DataFusion converters, and map
+// truncating DuckDB casts to named functions, as the DataFusion converter does for timestamps
+// (item RU3 of https://github.com/vortex-data/vortex/issues/11114).
 fn can_push_cast(cast: &duckdb::BoundCast<'_>, target: &duckdb::LogicalTypeRef) -> bool {
     !cast.is_try && target.is_primitive_integer() && cast.child.return_type().is_primitive_integer()
 }
@@ -679,47 +725,30 @@ fn try_from_expression_inner(
             {
                 return Ok(None);
             }
-            col(name)
+            normalize_time_zone(col(name), ctx.scope_dtype)
         }
         BoundConstant(const_) => lit(Scalar::try_from(const_.value)?),
-        BoundComparison(compare) => {
-            let operator: Operator = compare.op.try_into()?;
+        BoundComparison(comparison) => {
+            let dtype = operand_dtype(comparison.left);
 
-            let Some(left) = try_from_expression_inner(compare.left, ctx)? else {
+            let Some(left) = try_from_expression_inner(comparison.left, ctx)? else {
                 return Ok(None);
             };
-            let Some(right) = try_from_expression_inner(compare.right, ctx)? else {
+            let Some(right) = try_from_expression_inner(comparison.right, ctx)? else {
                 return Ok(None);
             };
 
-            Binary.new_expr(operator, [left, right])
+            match comparison.op {
+                DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_NOT_DISTINCT_FROM => {
+                    not_distinct_from(&dtype, left, right)
+                }
+                DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_DISTINCT_FROM => {
+                    not(not_distinct_from(&dtype, left, right))
+                }
+                op => compare(CompareOperator::try_from(op)?, &dtype, left, right),
+            }
         }
-        BoundBetween(between) => {
-            let Some(array) = try_from_expression_inner(between.input, ctx)? else {
-                return Ok(None);
-            };
-            let Some(lower) = try_from_expression_inner(between.lower, ctx)? else {
-                return Ok(None);
-            };
-            let Some(upper) = try_from_expression_inner(between.upper, ctx)? else {
-                return Ok(None);
-            };
-            Between.new_expr(
-                BetweenOptions {
-                    lower_strict: if between.lower_inclusive {
-                        StrictComparison::NonStrict
-                    } else {
-                        StrictComparison::Strict
-                    },
-                    upper_strict: if between.upper_inclusive {
-                        StrictComparison::NonStrict
-                    } else {
-                        StrictComparison::Strict
-                    },
-                },
-                [array, lower, upper],
-            )
-        }
+        BoundBetween(between) => return try_from_between(&between, ctx),
         ExpressionClass::BoundOperator(operator) => match operator.op {
             DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_NOT
             | DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_OPERATOR_IS_NULL
@@ -788,6 +817,56 @@ fn try_from_expression_inner(
     }))
 }
 
+/// Returns the dtype of a comparison operand, or [`DType::Null`] when it has no Vortex dtype. The
+/// dtype only selects the float semantics of the comparison.
+fn operand_dtype(operand: &ExpressionRef) -> DType {
+    DType::from_logical_type(operand.return_type(), Nullability::Nullable).unwrap_or(DType::Null)
+}
+
+fn try_from_between(
+    between: &duckdb::BoundBetween<'_>,
+    ctx: ConvertCtx<'_>,
+) -> VortexResult<Option<Expression>> {
+    let Some(array) = try_from_expression_inner(between.input, ctx)? else {
+        return Ok(None);
+    };
+    let Some(lower) = try_from_expression_inner(between.lower, ctx)? else {
+        return Ok(None);
+    };
+    let Some(upper) = try_from_expression_inner(between.upper, ctx)? else {
+        return Ok(None);
+    };
+
+    let dtype = operand_dtype(between.input);
+    let mode = compare_mode(&dtype);
+    if !mode.is_total_order() {
+        return Ok(Some(between_with_mode(
+            mode,
+            array,
+            lower,
+            between.lower_inclusive,
+            upper,
+            between.upper_inclusive,
+        )));
+    }
+
+    let strict = |inclusive: bool| {
+        if inclusive {
+            StrictComparison::NonStrict
+        } else {
+            StrictComparison::Strict
+        }
+    };
+
+    Ok(Some(Between.new_expr(
+        BetweenOptions {
+            lower_strict: strict(between.lower_inclusive),
+            upper_strict: strict(between.upper_inclusive),
+        },
+        [array, lower, upper],
+    )))
+}
+
 fn try_from_compare_in(
     operator: BoundOperator,
     ctx: ConvertCtx<'_>,
@@ -814,11 +893,12 @@ fn try_from_compare_in(
         return Ok(None);
     };
     let element_dtype = list_elements[0].dtype().clone();
-    let expr = in_list_of(element, element_dtype, list_elements)?;
+    let mode = compare_mode(&element_dtype);
+    let expr = in_list_of_with_mode(element, element_dtype, list_elements, mode)?;
     Ok(Some(if not_in { not(expr) } else { expr }))
 }
 
-impl TryFrom<DUCKDB_VX_EXPR_TYPE> for Operator {
+impl TryFrom<DUCKDB_VX_EXPR_TYPE> for CompareOperator {
     type Error = VortexError;
 
     fn try_from(value: DUCKDB_VX_EXPR_TYPE) -> VortexResult<Self> {
@@ -826,12 +906,16 @@ impl TryFrom<DUCKDB_VX_EXPR_TYPE> for Operator {
             DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_INVALID => {
                 vortex_bail!("invalid expression")
             }
-            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_EQUAL => Operator::Eq,
-            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_NOTEQUAL => Operator::NotEq,
-            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_LESSTHAN => Operator::Lt,
-            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_GREATERTHAN => Operator::Gt,
-            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_LESSTHANOREQUALTO => Operator::Lte,
-            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_GREATERTHANOREQUALTO => Operator::Gte,
+            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_EQUAL => CompareOperator::Eq,
+            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_NOTEQUAL => CompareOperator::NotEq,
+            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_LESSTHAN => CompareOperator::Lt,
+            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_GREATERTHAN => CompareOperator::Gt,
+            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_LESSTHANOREQUALTO => {
+                CompareOperator::Lte
+            }
+            DUCKDB_VX_EXPR_TYPE::DUCKDB_VX_EXPR_TYPE_COMPARE_GREATERTHANOREQUALTO => {
+                CompareOperator::Gte
+            }
             _ => vortex_bail!("cannot convert {:?}", value),
         })
     }

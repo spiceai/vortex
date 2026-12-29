@@ -17,15 +17,16 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::arrays::ListArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
-use vortex_array::arrays::TemporalArray;
 use vortex_array::arrays::VarBinViewArray;
 use vortex_array::assert_arrays_eq;
-use vortex_array::extension::datetime::TimeUnit;
 use vortex_array::validity::Validity;
 use vortex_compressor::scheme::CompressionEstimate;
+use vortex_compressor::scheme::Encoded;
 use vortex_compressor::scheme::EstimateVerdict;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::TimeUnit;
 
 use crate::ArrayAndStats;
 use crate::BtrBlocksCompressor;
@@ -36,8 +37,11 @@ use crate::PlanReuseOptions;
 use crate::RunChoice;
 use crate::SESSION;
 use crate::Scheme;
+use crate::SchemeExt;
+use crate::SchemeId;
 use crate::StatefulCompressor;
 use crate::schemes::integer::BitPackingScheme;
+use crate::schemes::string::OnPairScheme;
 
 thread_local! {
     /// How many times [`SearchCounter`] was estimated on this thread: once per search of an
@@ -188,11 +192,15 @@ fn a_column_replays_its_winner_until_the_challenge() -> VortexResult<()> {
 /// Compresses `runs` as the dictionary runs of one column, each of which knows the choice of the
 /// last run that was due for a search, and as chunks searched on their own. Returns the runs that
 /// searched for their own scheme, and both outputs.
-fn compress_runs(runs: &[ArrayRef]) -> VortexResult<(Vec<usize>, Vec<ArrayRef>, Vec<ArrayRef>)> {
+fn compress_runs(
+    runs: &[ArrayRef],
+    without: &[SchemeId],
+) -> VortexResult<(Vec<usize>, Vec<ArrayRef>, Vec<ArrayRef>)> {
     let mut ctx = SESSION.create_execution_ctx();
     let compressor = BtrBlocksCompressorBuilder::from_session(&SESSION)
         .unrestricted()
         .with_new_scheme(&StringSearchCounter)
+        .exclude_schemes(without.iter().copied())
         .build();
     let searched = runs
         .iter()
@@ -234,7 +242,7 @@ fn log_lines(text: &str, ids: usize, rng: &mut StdRng) -> ArrayRef {
 }
 
 /// Runs whose ratios differ by more than the 10% a stream allows, and which the same scheme
-/// suits, search once every nine runs, and are stored as a search of their own stores them.
+/// suits (OnPair, which would win only the longer lines, is left out), search once every nine runs, and are stored as a search of their own stores them.
 #[test]
 fn dictionary_runs_replay_the_scheme_of_the_run_itself() -> VortexResult<()> {
     let mut rng = StdRng::seed_from_u64(7);
@@ -243,7 +251,7 @@ fn dictionary_runs_replay_the_scheme_of_the_run_itself() -> VortexResult<()> {
     let runs: Vec<ArrayRef> = (0..20)
         .map(|run| log_lines(if run % 3 == 0 { text } else { &longer }, 1, &mut rng))
         .collect();
-    let (searches, outputs, searched) = compress_runs(&runs)?;
+    let (searches, outputs, searched) = compress_runs(&runs, &[OnPairScheme::default().id()])?;
     let ratio = |run: usize| runs[run].nbytes() as f64 / searched[run].nbytes() as f64;
     let drift = ratio(1) / ratio(0);
     assert!((1.12..1.2).contains(&drift), "{drift}");
@@ -258,11 +266,12 @@ fn dictionary_runs_replay_the_scheme_of_the_run_itself() -> VortexResult<()> {
 #[test]
 fn a_dictionary_run_with_a_much_worse_ratio_is_searched_afresh() -> VortexResult<()> {
     let mut rng = StdRng::seed_from_u64(7);
-    let text = "GET /api/v1/orders handled by checkout in 12 ms";
+    let text = "GET /api/v1/orders handled by checkout in 12 ms, \
+                tenant=default region=west zone=a cached=no";
     let runs: Vec<ArrayRef> = (0..30)
         .map(|run| log_lines(text, if (12..24).contains(&run) { 6 } else { 1 }, &mut rng))
         .collect();
-    let (searches, outputs, searched) = compress_runs(&runs)?;
+    let (searches, outputs, searched) = compress_runs(&runs, &[])?;
     assert_ne!(searched[0].encoding_id(), searched[12].encoding_id());
     // Runs 0, 9, 18 and 27 are due, and run 18 chooses the scheme for its own kind. The better
     // ratios from run 24 on lead to no search.
@@ -557,7 +566,7 @@ fn stateful_nested_and_temporal_chunks_roundtrip() -> VortexResult<()> {
         let range = if i % 6 == 5 { 1 << 50 } else { 1000 };
         let a = ints(rows, range, i);
         let names = strings((0..rows).map(|r| Some(format!("Name{}", (r as u64 + i) % 13))));
-        let s = StructArray::from_fields(&[("a", a.clone()), ("Name", names)])?.into_array();
+        let s = StructArray::from_fields(&[("a", a), ("Name", names)])?.into_array();
         let compressed = structs.compress(&s, &mut ctx)?;
         assert_arrays_eq!(compressed, s, &mut ctx);
 
@@ -590,7 +599,7 @@ fn stateful_nested_and_temporal_chunks_roundtrip() -> VortexResult<()> {
     Ok(())
 }
 
-/// Bit-packs integers under 1,000 and refuses larger ones in its estimate only: its `compress`
+/// Bit-packs integers under 1,000 and refuses larger ones in its estimate only: its `encode`
 /// assumes the estimate was asked, as ALP-RD's does for `f16`.
 #[derive(Debug)]
 struct SmallIntsOnly;
@@ -622,25 +631,25 @@ impl Scheme for SmallIntsOnly {
         exec_ctx: &mut ExecutionCtx,
     ) -> CompressionEstimate {
         CompressionEstimate::Verdict(if all_small(data, exec_ctx) {
-            EstimateVerdict::AlwaysUse
+            // Win directly without competing on a trial of the sample.
+            EstimateVerdict::Ratio(f64::MAX)
         } else {
             EstimateVerdict::Skip
         })
     }
 
-    fn compress(
+    fn encode(
         &self,
-        compressor: &CascadingCompressor,
         data: &ArrayAndStats,
-        compress_ctx: CompressorContext,
+        compress_ctx: &CompressorContext,
         exec_ctx: &mut ExecutionCtx,
-    ) -> VortexResult<ArrayRef> {
+    ) -> VortexResult<Encoded> {
         assert!(
             all_small(data, exec_ctx),
             "compressed with on data its estimate skips"
         );
         SMALL_INTS_COMPRESSED.with(|count| count.set(count.get() + 1));
-        BitPackingScheme::v1().compress(compressor, data, compress_ctx, exec_ctx)
+        BitPackingScheme::v1().encode(data, compress_ctx, exec_ctx)
     }
 }
 

@@ -15,6 +15,9 @@ use crate::filesystem::FileSystem;
 impl dyn FileSystem + '_ {
     /// Expand a glob pattern, returning matching files as a stream.
     ///
+    /// `*`, `?`, and character classes match within a single path component. Use `**` as a
+    /// separate component to match zero or more directories.
+    ///
     /// Extracts the directory prefix before the first glob character and uses it
     /// to narrow the [`list`](FileSystem::list) call. The full glob pattern is
     /// then applied as a filter over the listed entries.
@@ -39,8 +42,18 @@ impl dyn FileSystem + '_ {
 
         let glob_pattern = glob::Pattern::new(pattern)
             .map_err(|e| vortex_err!("Invalid glob pattern '{}': {}", pattern, e))?;
+        let options = glob::MatchOptions {
+            require_literal_separator: true,
+            ..glob::MatchOptions::new()
+        };
 
-        let listing_prefix = glob_list_prefix(pattern).trim_end_matches('/');
+        let raw_prefix = glob_list_prefix(pattern);
+        let trimmed_prefix = raw_prefix.trim_end_matches('/');
+        let listing_prefix = if trimmed_prefix.is_empty() && !raw_prefix.is_empty() {
+            "/"
+        } else {
+            trimmed_prefix
+        };
 
         tracing::debug!(
             "Performing glob with pattern '{}' and listing prefix '{}'",
@@ -50,7 +63,7 @@ impl dyn FileSystem + '_ {
         let stream = self
             .list(listing_prefix)
             .try_filter(move |listing| {
-                let matches = glob_pattern.matches(&listing.path);
+                let matches = glob_pattern.matches_with(&listing.path, options);
                 async move { matches }
             })
             .into_stream()
@@ -92,6 +105,7 @@ mod tests {
 
     use async_trait::async_trait;
     use futures::TryStreamExt;
+    use parking_lot::Mutex;
     use vortex_error::vortex_panic;
 
     use super::*;
@@ -248,5 +262,96 @@ mod tests {
     #[test]
     fn test_validate_glob_escaped_bracket() {
         assert!(validate_glob("path\\[test].txt").is_err());
+    }
+
+    #[derive(Debug)]
+    struct RecordingListFileSystem {
+        recorded_prefixes: Mutex<Vec<String>>,
+        paths: Vec<&'static str>,
+    }
+
+    #[async_trait]
+    impl FileSystem for RecordingListFileSystem {
+        fn list(&self, prefix: &str) -> BoxStream<'_, VortexResult<FileListing>> {
+            self.recorded_prefixes.lock().push(prefix.to_string());
+            let items: Vec<_> = self
+                .paths
+                .iter()
+                .filter(|p| {
+                    if prefix.is_empty() {
+                        !p.starts_with('/')
+                    } else {
+                        p.starts_with(prefix)
+                    }
+                })
+                .map(|p| {
+                    Ok(FileListing {
+                        path: (*p).to_string(),
+                        size: Some(1),
+                    })
+                })
+                .collect();
+            stream::iter(items).boxed()
+        }
+
+        async fn head(&self, _path: &str) -> VortexResult<Option<FileListing>> {
+            vortex_panic!("head() should not be called")
+        }
+
+        async fn open_read(&self, _path: &str) -> VortexResult<Arc<dyn VortexReadAt>> {
+            vortex_panic!("open_read() should not be called")
+        }
+
+        async fn delete(&self, _path: &str) -> VortexResult<()> {
+            vortex_panic!("delete() should not be called")
+        }
+    }
+
+    #[tokio::test]
+    async fn test_glob_requires_double_star_to_cross_directories() -> VortexResult<()> {
+        let direct = "data-01/part.vortex";
+        let archived = "data-01/archive/part.vortex";
+        let fs = RecordingListFileSystem {
+            recorded_prefixes: Mutex::new(Vec::new()),
+            paths: vec![direct, archived],
+        };
+        let fs_dyn: &dyn FileSystem = &fs;
+
+        for (pattern, expected) in [
+            ("data-*/part.vortex", vec![direct]),
+            ("data-*/**/part.vortex", vec![archived, direct]),
+        ] {
+            let mut paths: Vec<_> = fs_dyn
+                .glob(pattern)?
+                .map_ok(|listing| listing.path)
+                .try_collect()
+                .await?;
+            paths.sort_unstable();
+            assert_eq!(paths, expected, "{pattern}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_glob_preserves_root_slash_and_empty_listing_prefix() -> VortexResult<()> {
+        let fs = RecordingListFileSystem {
+            recorded_prefixes: Mutex::new(Vec::new()),
+            paths: vec![
+                "/data-01/part.vortex",
+                "/other/skip.txt",
+                "a.vortex",
+                "notes.txt",
+            ],
+        };
+        let fs_dyn: &dyn FileSystem = &fs;
+
+        let abs: Vec<_> = fs_dyn.glob("/data-*/part.vortex")?.try_collect().await?;
+        let rel: Vec<_> = fs_dyn.glob("*.vortex")?.try_collect().await?;
+        assert_eq!(abs.len(), 1);
+        assert_eq!(abs[0].path, "/data-01/part.vortex");
+        assert_eq!(rel.len(), 1);
+        assert_eq!(rel[0].path, "a.vortex");
+        assert_eq!(*fs.recorded_prefixes.lock(), vec!["/", ""]);
+        Ok(())
     }
 }

@@ -42,8 +42,8 @@ pub fn for_v2_id() -> ArrayId {
 /// its metadata. Arrays whose chunks have different references serialize as
 /// `fastlanes.for.v2`, which stores them as a child.
 ///
-/// Register this plugin, or call [`crate::initialize`], to enable serde. Direct registration of
-/// [`FoR`] does not support serde.
+/// Register this plugin, or call [`crate::initialize`], to enable serde. [`FoR`] does not
+/// implement [`ArrayPlugin`], so it cannot be registered on its own.
 #[derive(Clone, Debug)]
 pub struct FoRPlugin;
 
@@ -58,6 +58,26 @@ impl ArrayPlugin for FoRPlugin {
 
     fn write_ids(&self) -> Vec<ArrayId> {
         vec![for_v1_id(), for_v2_id()]
+    }
+
+    fn serialized_id(
+        &self,
+        array: &ArrayRef,
+        _session: &VortexSession,
+    ) -> VortexResult<Option<ArrayId>> {
+        let view = array.as_opt::<FoR>().ok_or_else(|| {
+            vortex_err!(
+                "FoR plugin requires a FoR array, got {}",
+                array.encoding_id()
+            )
+        })?;
+
+        let id = match view.references() {
+            FoRReferences::Global(_) => for_v1_id(),
+            FoRReferences::Blocked(_) => for_v2_id(),
+        };
+
+        Ok(Some(id))
     }
 
     fn serialize(

@@ -3,6 +3,7 @@
 
 //! This module defines the default layout strategy for a Vortex file.
 
+use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -10,11 +11,13 @@ use vortex_array::dtype::FieldPath;
 use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::PlanReuseOptions;
+use vortex_btrblocks::RunCompressor;
 use vortex_btrblocks::SchemeExt;
 use vortex_btrblocks::schemes::integer::IntDictScheme;
 use vortex_edition::ComponentKind;
 use vortex_edition::EditionSessionExt;
 use vortex_error::VortexExpect;
+use vortex_functions::variant_shred::VariantShreddingPolicy;
 use vortex_layout::LayoutStrategy;
 use vortex_layout::VTable;
 use vortex_layout::layouts::buffered::BufferedStrategy;
@@ -22,6 +25,8 @@ use vortex_layout::layouts::chunked::writer::ChunkedLayoutStrategy;
 use vortex_layout::layouts::collect::CollectStrategy;
 use vortex_layout::layouts::compressed::CompressingStrategy;
 use vortex_layout::layouts::compressed::CompressorPlugin;
+use vortex_layout::layouts::constant::ConstantStrategy;
+use vortex_layout::layouts::dict::writer::DictLayoutConstraints;
 use vortex_layout::layouts::dict::writer::DictLayoutOptions;
 use vortex_layout::layouts::dict::writer::DictStrategy;
 use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
@@ -41,8 +46,8 @@ const ONE_MEG: u64 = 1 << 20;
 #[derive(Clone)]
 enum CompressorConfig {
     /// A [`BtrBlocksCompressorBuilder`] that [`WriteStrategyBuilder::build`] will finalize.
-    /// `IntDictScheme` is automatically excluded from the data compressor to prevent recursive
-    /// dictionary encoding.
+    /// `IntDictScheme` is automatically excluded when compressing dictionary codes to prevent
+    /// recursive dictionary encoding.
     BtrBlocks(BtrBlocksCompressorBuilder),
     /// An opaque compressor used as-is for both data and stats compression.
     Opaque(Arc<dyn CompressorPlugin>),
@@ -55,6 +60,89 @@ impl std::fmt::Debug for CompressorConfig {
             Self::Opaque(_) => f.write_str("Opaque"),
         }
     }
+}
+
+/// The compressors that [`WriteStrategyBuilder::build`] derives from a [`CompressorConfig`].
+struct Compressors {
+    /// Compresses dictionary codes.
+    codes: Arc<dyn CompressorPlugin>,
+    /// Compresses everything else: chunks that dictionary encoding rejects, dictionary values and
+    /// stats tables. It also probes columns for dictionary encoding by default.
+    full: Arc<dyn CompressorPlugin>,
+    /// Shares the choice for dictionary values across runs of this column.
+    runs: Option<RunCompressor>,
+}
+
+impl CompressorConfig {
+    /// Splits the configured compressor into the codes and full compressors.
+    ///
+    /// The codes compressor excludes `IntDictScheme` because `DictStrategy` already
+    /// dictionary-encoded the column, and dictionary-encoding its integer codes again would be
+    /// redundant. The full compressor keeps every scheme, so chunks that `DictStrategy` rejects can
+    /// still use integer dictionaries, e.g. for a decimal's most significant part. An opaque
+    /// compressor is used as-is for both.
+    fn into_compressors(self, plan_reuse: Option<PlanReuseOptions>) -> Compressors {
+        match self {
+            CompressorConfig::BtrBlocks(builder) => {
+                let codes = builder
+                    .clone()
+                    .exclude_schemes([IntDictScheme.id()])
+                    .build();
+                let full = with_plan_reuse(builder.build(), plan_reuse);
+                Compressors {
+                    codes: Arc::new(with_plan_reuse(codes, plan_reuse)),
+                    runs: full.run_compressor(),
+                    full: Arc::new(full),
+                }
+            }
+            CompressorConfig::Opaque(compressor) => Compressors {
+                codes: Arc::clone(&compressor),
+                full: compressor,
+                runs: None,
+            },
+        }
+    }
+}
+
+/// Coalesces chunks up to the data block target size, then compresses them with `compressor`
+/// and passes them to `buffered`.
+fn coalesce_then_compress(
+    buffered: BufferedStrategy,
+    compressor: Arc<dyn CompressorPlugin>,
+    row_block_size: usize,
+    data_block_target_bytes: Option<u64>,
+    max_bytes: Option<u64>,
+    stateful: bool,
+) -> RepartitionStrategy {
+    RepartitionStrategy::new(
+        CompressingStrategy::new(buffered, compressor)
+            .with_group_rows(if max_bytes.is_some() {
+                row_block_size
+            } else {
+                0
+            })
+            .with_stateful(stateful),
+        RepartitionWriterOptions {
+            // Write stream partitions roughly become segments. Because Vortex never reads less
+            // than one segment, the size of segments and, therefore, partitions, must be small
+            // enough to both (1) allow fine-grained random access reads and (2) allow
+            // sufficient read concurrency for the desired throughput. One megabyte is small
+            // enough to achieve this for S3 (Durner et al., "Exploiting Cloud Object Storage for
+            // High-Performance Analytics", VLDB Vol 16, Iss 11).
+            block_size_minimum: data_block_target_bytes.unwrap_or(0),
+            block_len_multiple: row_block_size,
+            block_size_target: data_block_target_bytes,
+            canonicalize: true,
+        },
+    )
+    .with_block_size_maximum(max_bytes)
+}
+
+/// A field can replace its entire writer or just customize the table's Variant policy.
+#[derive(Clone)]
+enum FieldWriter {
+    Layout(Arc<dyn LayoutStrategy>),
+    Variant(Arc<dyn VariantShreddingPolicy>),
 }
 
 /// Build a new [writer strategy](LayoutStrategy) to compress and reorganize chunks of a Vortex
@@ -71,10 +159,13 @@ impl std::fmt::Debug for CompressorConfig {
 #[derive(Clone)]
 pub struct WriteStrategyBuilder {
     compressor: CompressorConfig,
+    variant_shredding: Option<Arc<dyn VariantShreddingPolicy>>,
     row_block_size: usize,
     data_block_target_bytes: Option<u64>,
     data_block_max_bytes: Option<u64>,
-    field_writers: HashMap<FieldPath, Arc<dyn LayoutStrategy>>,
+    dict_constraints: DictLayoutConstraints,
+    column_buffer_bytes: u64,
+    field_writers: HashMap<FieldPath, FieldWriter>,
     flat_strategy: Option<Arc<dyn LayoutStrategy>>,
     probe_compressor: Option<Arc<dyn CompressorPlugin>>,
     /// How each column reuses earlier chunks' scheme decisions, or `None` to search every chunk.
@@ -103,12 +194,15 @@ impl WriteStrategyBuilder {
     /// further configured, and then finally built yielding the [`LayoutStrategy`].
     pub fn from_session(session: &VortexSession) -> Self {
         Self {
+            variant_shredding: None,
             compressor: CompressorConfig::BtrBlocks(BtrBlocksCompressorBuilder::from_session(
                 session,
             )),
             row_block_size: 8192,
             data_block_target_bytes: Some(ONE_MEG),
             data_block_max_bytes: None,
+            dict_constraints: DictLayoutConstraints::default(),
+            column_buffer_bytes: 2 * ONE_MEG,
             field_writers: HashMap::new(),
             flat_strategy: None,
             probe_compressor: None,
@@ -119,10 +213,73 @@ impl WriteStrategyBuilder {
         }
     }
 
+    /// Chooses typed fields for Variant columns when the write edition permits the Variant layout.
+    /// By default the writer preserves the shredding supplied by the input.
+    ///
+    /// A policy may select a fixed schema, infer one from a bounded sample spanning input chunks
+    /// (and re-sample on schema drift), or return `None` to leave a column unshredded. For
+    /// example, to shred a `kind` string field across Variant columns:
+    ///
+    /// ```
+    /// use vortex_array::dtype::{DType, Nullability::Nullable};
+    /// use vortex_file::WriteStrategyBuilder;
+    /// use vortex_functions::variant_shred::FixedShredding;
+    /// # use vortex_session::VortexSession;
+    /// # fn example(session: &VortexSession) {
+    /// let schema = DType::struct_([("kind", DType::Utf8(Nullable))], Nullable);
+    /// let strategy = WriteStrategyBuilder::from_session(session)
+    ///     .with_variant_shredding(FixedShredding::new(schema))
+    ///     .build();
+    /// # }
+    /// ```
+    pub fn with_variant_shredding(mut self, policy: impl VariantShreddingPolicy) -> Self {
+        self.variant_shredding = Some(Arc::new(policy));
+        self
+    }
+
+    /// Overrides the default shredding policy beneath a named field in the table.
+    /// The table dispatcher resolves the column before sampling. A policy sees only that
+    /// column's values, so its schema is relative to each document. Other columns keep the
+    /// default policy. Compression and layout settings are inherited from this builder.
+    ///
+    /// ```
+    /// use vortex_array::dtype::{DType, Nullability::Nullable};
+    /// use vortex_array::field_path;
+    /// use vortex_file::WriteStrategyBuilder;
+    /// use vortex_functions::variant_shred::FixedShredding;
+    /// # use vortex_session::VortexSession;
+    /// # fn example(session: &VortexSession) {
+    /// let schema = DType::struct_([("kind", DType::Utf8(Nullable))], Nullable);
+    /// let strategy = WriteStrategyBuilder::from_session(session)
+    ///     .with_variant_shredding_for(field_path!(event.payload), FixedShredding::new(schema))
+    ///     .build();
+    /// # }
+    /// ```
+    ///
+    /// Like [`Self::with_field_writer`], this replaces a previous override at the same path.
+    ///
+    /// # Panics
+    ///
+    /// Building panics on empty paths or when one override is an ancestor of another.
+    pub fn with_variant_shredding_for(
+        mut self,
+        field: impl Into<FieldPath>,
+        policy: impl VariantShreddingPolicy,
+    ) -> Self {
+        self.field_writers
+            .insert(field.into(), FieldWriter::Variant(Arc::new(policy)));
+        self
+    }
+
     /// Override the row block size used for row repartitioning and zoned statistics.
     ///
     /// Larger blocks reduce footer/statistics overhead. Smaller blocks can improve pruning and
     /// random-access locality.
+    ///
+    /// The metadata of a zoned layout stores its zone length as a `u32`, so a row block of more
+    /// rows is written with zones of `u32::MAX` rows. A write that permits only the legacy
+    /// `vortex.stats` layout writes one zone per row block, and fails at a block that is longer
+    /// than that.
     pub fn with_row_block_size(mut self, row_block_size: usize) -> Self {
         self.row_block_size = row_block_size;
         self
@@ -144,12 +301,43 @@ impl WriteStrategyBuilder {
     /// or binary column has no fixed width, so its blocks hold the full row count whatever its
     /// rows weigh, and a reader that needs one row reads the whole block. With a maximum, a
     /// block over it is split into blocks of a power-of-two number of rows, each at or under
-    /// about the maximum. Zone statistics keep [`Self::with_row_block_size`] rows. Encodings
-    /// are chosen once per [`Self::with_row_block_size`] rows and reused for the split blocks.
+    /// about the maximum. Zone statistics keep [`Self::with_row_block_size`] rows. With
+    /// stateful reuse disabled, BtrBlocks chooses encodings once per group of split blocks.
     ///
     /// `None`, the default, leaves blocks at the row block size.
     pub fn with_data_block_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
         self.data_block_max_bytes = max_bytes;
+        self
+    }
+
+    /// Override the maximum size of a dictionary's values, in bytes before compression.
+    ///
+    /// Once a dictionary reaches it, the remaining rows start a new dictionary. Larger
+    /// dictionaries mean fewer of them, so a column's values and codes are written in longer
+    /// contiguous runs, at the cost of a read of a few rows fetching and decoding a larger
+    /// dictionary.
+    pub fn with_dict_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.dict_constraints.max_bytes = max_bytes;
+        self
+    }
+
+    /// Limit the number of distinct values in each shared dictionary (default 65,535).
+    ///
+    /// The writer chooses the code width up front. A limit above 65,536 opts into
+    /// `u32` codes unless the column's value domain fits in a narrower type.
+    /// The [byte budget](Self::with_dict_max_bytes) still applies independently.
+    pub fn with_dict_max_len(mut self, max_len: u32) -> Self {
+        self.dict_constraints.max_len = max_len;
+        self
+    }
+
+    /// Override how many compressed bytes each column buffers so its chunks are written next to
+    /// each other.
+    ///
+    /// Each column holds up to about twice this size. Larger values write longer contiguous runs;
+    /// smaller values hold less memory. Defaults to 2 MiB.
+    pub fn with_column_buffer_bytes(mut self, bytes: u64) -> Self {
+        self.column_buffer_bytes = bytes;
         self
     }
 
@@ -162,7 +350,8 @@ impl WriteStrategyBuilder {
         field: impl Into<FieldPath>,
         writer: Arc<dyn LayoutStrategy>,
     ) -> Self {
-        self.field_writers.insert(field.into(), writer);
+        self.field_writers
+            .insert(field.into(), FieldWriter::Layout(writer));
         self
     }
 
@@ -199,8 +388,6 @@ impl WriteStrategyBuilder {
         self
     }
 
-    /// Builds the canonical [`LayoutStrategy`] implementation, with the configured overrides
-    /// applied.
     /// Configure how the chunks of each column reuse earlier compression decisions.
     ///
     /// By default each column uses [`PlanReuseOptions::default`]: a chunk replays the schemes
@@ -213,6 +400,7 @@ impl WriteStrategyBuilder {
         self
     }
 
+    /// Builds the canonical [`LayoutStrategy`] with the configured overrides.
     pub fn build(self) -> Arc<dyn LayoutStrategy> {
         let flat: Arc<dyn LayoutStrategy> = if let Some(flat) = self.flat_strategy {
             flat
@@ -220,109 +408,71 @@ impl WriteStrategyBuilder {
             Arc::new(FlatLayoutStrategy::default())
         };
 
-        let compressor = self.compressor;
-
         // 7. for each chunk create a flat layout
         let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
         // 6. buffer chunks so they end up with closer segment ids physically
-        let buffered = BufferedStrategy::new(chunked, 2 * ONE_MEG); // 2MB
+        let buffered = BufferedStrategy::new(chunked, self.column_buffer_bytes);
 
-        // 5. compress each chunk.
-        // Exclude IntDictScheme from the data compressor because DictStrategy (step 3) already
-        // dictionary-encodes columns. Allowing IntDictScheme here would redundantly
-        // dictionary-encode the integer codes produced by that earlier step.
-        let plan_reuse = self.plan_reuse;
-        let stateful = plan_reuse.is_some();
-        let data_compressor: Arc<dyn CompressorPlugin> = match &compressor {
-            CompressorConfig::BtrBlocks(builder) => Arc::new(with_plan_reuse(
-                builder
-                    .clone()
-                    .exclude_schemes([IntDictScheme.id()])
-                    .build(),
-                plan_reuse,
-            )),
-            CompressorConfig::Opaque(compressor) => Arc::clone(compressor),
-        };
-        // Choose encodings once per row block when a block is split into smaller data blocks
-        // (see `with_data_block_max_bytes`); without a maximum no block is split.
-        let compressing = CompressingStrategy::new(buffered, data_compressor)
-            .with_group_rows(if self.data_block_max_bytes.is_some() {
-                self.row_block_size
-            } else {
-                0
-            })
-            .with_stateful(stateful);
-
-        // 4. prior to compression, coalesce up to a minimum size
-        let coalescing = RepartitionStrategy::new(
-            compressing,
-            RepartitionWriterOptions {
-                // Write stream partitions roughly become segments. Because Vortex never reads less
-                // than one segment, the size of segments and, therefore, partitions, must be small
-                // enough to both (1) allow fine-grained random access reads and (2) allow
-                // sufficient read concurrency for the desired throughput. One megabyte is small
-                // enough to achieve this for S3 (Durner et al., "Exploiting Cloud Object Storage for
-                // High-Performance Analytics", VLDB Vol 16, Iss 11).
-                block_size_minimum: self.data_block_target_bytes.unwrap_or(0),
-                block_len_multiple: self.row_block_size,
-                block_size_target: self.data_block_target_bytes,
-                canonicalize: true,
-            },
-        )
-        .with_block_size_maximum(self.data_block_max_bytes);
+        // 4. coalesce chunks up to a minimum size, then 5. compress each chunk.
+        // Dict codes and the chunks DictStrategy rejects get separate pipelines because they use
+        // different compressors; see `CompressorConfig::into_compressors`.
+        let stateful = self.plan_reuse.is_some();
+        let compressors = self.compressor.into_compressors(self.plan_reuse);
+        let codes = coalesce_then_compress(
+            buffered.clone(),
+            compressors.codes,
+            self.row_block_size,
+            self.data_block_target_bytes,
+            self.data_block_max_bytes,
+            stateful,
+        );
+        let fallback = coalesce_then_compress(
+            buffered,
+            Arc::clone(&compressors.full),
+            self.row_block_size,
+            self.data_block_target_bytes,
+            self.data_block_max_bytes,
+            stateful,
+        );
+        let full_compressor = compressors.full;
 
         // 2.1. | 3.1. compress stats tables and dict values.
-        let (stats_compressor, run_compressor): (Arc<dyn CompressorPlugin>, _) = match compressor {
-            CompressorConfig::BtrBlocks(builder) => {
-                let compressor = with_plan_reuse(builder.build(), plan_reuse);
-                let run_compressor = compressor.run_compressor();
-                (Arc::new(compressor), run_compressor)
-            }
-            CompressorConfig::Opaque(compressor) => (compressor, None),
-        };
         let compress_then_flat =
-            CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&stats_compressor))
+            CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&full_compressor))
                 .with_stateful(stateful);
 
         // 3. apply dict encoding or fallback
         let probe_compressor = if let Some(probe_compressor) = self.probe_compressor {
             probe_compressor
         } else {
-            Arc::clone(&stats_compressor)
+            full_compressor
         };
-        let dict_options = DictLayoutOptions {
-            probe_len: self.row_block_size,
-            ..Default::default()
+        // RunChoices compresses the values itself. Send those outputs straight to the leaf.
+        let values: Arc<dyn LayoutStrategy> = if compressors.runs.is_some() {
+            Arc::clone(&flat)
+        } else {
+            Arc::new(compress_then_flat.clone())
         };
-        let dict = match run_compressor {
-            Some(run_compressor) => DictStrategy::new(
-                coalescing.clone(),
-                flat,
-                coalescing,
-                dict_options,
-                probe_compressor,
-            )
-            .with_run_compressor(run_compressor),
-            None => DictStrategy::new(
-                coalescing.clone(),
-                compress_then_flat.clone(),
-                coalescing,
-                dict_options,
-                probe_compressor,
-            ),
-        };
+        let mut dict = DictStrategy::new(
+            codes,
+            values,
+            fallback,
+            DictLayoutOptions {
+                constraints: self.dict_constraints,
+                probe_len: self.row_block_size,
+            },
+            probe_compressor,
+        );
+        if let Some(runs) = compressors.runs {
+            dict = dict.with_run_compressor(runs);
+        }
 
         let row_block_size = NonZeroUsize::new(self.row_block_size).vortex_expect("must be non 0");
+        let zone_len = NonZeroU32::try_from(row_block_size).unwrap_or(NonZeroU32::MAX);
+        let zoned = ZonedLayoutOptions::with_one_default_zone(zone_len);
 
         // 2. calculate stats for each row group
-        let stats = ZonedStrategy::new(
-            dict,
-            compress_then_flat.clone(),
-            ZonedLayoutOptions {
-                block_size: row_block_size,
-                ..Default::default()
-            },
-        );
+        let stats = ZonedStrategy::new(dict, compress_then_flat.clone(), zoned.clone());
 
         // 1. repartition each column to fixed row counts
         let repartition = RepartitionStrategy::new(
@@ -337,26 +487,26 @@ impl WriteStrategyBuilder {
             },
         );
 
+        // 0.1. write a column with one value in all rows as one constant chunk, without the
+        // repartition steps that follow
+        let constant = ConstantStrategy::new(repartition, Arc::clone(&flat));
+
         // 0. start with splitting columns
         let validity_strategy = CollectStrategy::new(compress_then_flat.clone());
 
-        // Take any field overrides from the builder and apply them to the final strategy.
         let mut table_strategy =
-            TableStrategy::new(Arc::new(validity_strategy), Arc::new(repartition))
-                .with_field_writers(self.field_writers);
+            TableStrategy::new(Arc::new(validity_strategy), Arc::new(constant));
+
+        if let Some(policy) = self.variant_shredding {
+            table_strategy = table_strategy.with_variant_shredding(policy);
+        }
 
         if self.use_list_layout {
             // We need a closure here to enable recursive application of list layout.
             table_strategy = table_strategy.with_list_layout_factory(
                 move |list_layout: ListLayoutStrategy| -> Arc<dyn LayoutStrategy> {
-                    let zoned = ZonedStrategy::new(
-                        list_layout,
-                        compress_then_flat.clone(),
-                        ZonedLayoutOptions {
-                            block_size: row_block_size,
-                            ..Default::default()
-                        },
-                    );
+                    let zoned =
+                        ZonedStrategy::new(list_layout, compress_then_flat.clone(), zoned.clone());
                     Arc::new(RepartitionStrategy::new(
                         zoned,
                         RepartitionWriterOptions {
@@ -370,6 +520,17 @@ impl WriteStrategyBuilder {
             );
         }
 
+        for (path, field) in self.field_writers {
+            let writer: Arc<dyn LayoutStrategy> = match field {
+                FieldWriter::Layout(writer) => writer,
+                FieldWriter::Variant(policy) => Arc::new(
+                    table_strategy
+                        .child_dispatcher()
+                        .with_variant_shredding(policy),
+                ),
+            };
+            table_strategy = table_strategy.with_field_writer(path, writer);
+        }
         Arc::new(table_strategy)
     }
 }

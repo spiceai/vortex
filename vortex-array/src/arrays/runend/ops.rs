@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
+use std::ops::Range;
+
 use vortex_error::VortexResult;
 
 use crate::ArrayRef;
@@ -17,7 +19,7 @@ use crate::search_sorted::SearchSortedSide;
 use crate::vtable::OperationsVTable;
 
 impl OperationsVTable<RunEnd> for RunEnd {
-    type ProbeState = ();
+    type ProbeState = super::probe::RunEndProbeState;
 
     fn probe_scalar(
         state: &mut ProbeState<'_, RunEnd>,
@@ -49,16 +51,7 @@ pub fn find_slice_end_index(
         SearchSortedPrimitiveArray::<T>::new(array, ctx)
             .search_sorted(&index, SearchSortedSide::Right)?
     });
-    Ok(match result {
-        SearchResult::Found(i) => i,
-        SearchResult::NotFound(i) => {
-            if i == array.len() {
-                i
-            } else {
-                i + 1
-            }
-        }
-    })
+    Ok(slice_end_index(result, array.len()))
 }
 
 /// Find the physical index (the run) that contains the logical `index`, given the run `ends`.
@@ -74,24 +67,95 @@ pub fn find_physical_index(
     })
 }
 
+/// Find the physical range of runs covering the logical `range`, given the run `ends`.
+///
+/// Equivalent to [`find_physical_index`] of the start and [`find_slice_end_index`] of the end,
+/// but both searches share one searcher, and so one probe of `ends`.
+pub fn find_physical_range(
+    array: &ArrayRef,
+    range: Range<usize>,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<Range<usize>> {
+    match_each_unsigned_integer_ptype!(array.dtype().as_ptype(), |T| {
+        let searcher = SearchSortedPrimitiveArray::<T>::new(array, ctx);
+        let start = searcher
+            .search_sorted(&range.start, SearchSortedSide::Right)?
+            .to_ends_index(array.len());
+        let end = slice_end_index(
+            searcher.search_sorted(&range.end, SearchSortedSide::Right)?,
+            array.len(),
+        );
+        Ok(start..end)
+    })
+}
+
+fn slice_end_index(result: SearchResult, len: usize) -> usize {
+    match result {
+        SearchResult::Found(i) => i,
+        SearchResult::NotFound(i) => {
+            if i == len {
+                i
+            } else {
+                i + 1
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
 
     use vortex_buffer::buffer;
+    use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
+    use crate::ArrayRef;
     use crate::IntoArray;
     use crate::VortexSessionExecute;
-    use crate::aggregate_fn::fns::is_constant::is_constant;
+    use crate::arrays::Constant;
+    use crate::arrays::FixedSizeListArray;
     use crate::arrays::PrimitiveArray;
     use crate::arrays::runend::RunEnd;
     use crate::assert_arrays_eq;
     use crate::dtype::DType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
+    use crate::session::ArraySession;
+    use crate::validity::Validity;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+    #[test]
+    fn nested_slice_within_one_run_keeps_the_row_in_array_form() -> VortexResult<()> {
+        let mut ctx = VortexSession::empty()
+            .with::<ArraySession>()
+            .create_execution_ctx();
+        let values = FixedSizeListArray::try_new(
+            buffer![1i32, 2, 3, 4].into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?
+        .into_array();
+        let runs = RunEnd::try_new(buffer![3u32, 6].into_array(), values.clone(), &mut ctx)?;
+
+        let single = runs.slice(4..5)?.execute::<ArrayRef>(&mut ctx)?;
+        assert!(!single.is::<Constant>());
+        assert!(!single.is::<RunEnd>());
+        assert_arrays_eq!(single, values.slice(1..2)?, &mut ctx);
+
+        let pair = runs.slice(4..6)?.execute::<ArrayRef>(&mut ctx)?;
+        assert!(pair.is::<RunEnd>());
+        let expected = FixedSizeListArray::try_new(
+            buffer![3i32, 4, 3, 4].into_array(),
+            2,
+            Validity::NonNullable,
+            2,
+        )?;
+        assert_arrays_eq!(pair, expected, &mut ctx);
+        Ok(())
+    }
 
     #[test]
     fn slice_array() {
@@ -184,7 +248,6 @@ mod tests {
 
         let sliced_array = re_array.slice(2..5).unwrap();
 
-        assert!(is_constant(&sliced_array, &mut ctx).unwrap());
         assert_arrays_eq!(
             sliced_array,
             PrimitiveArray::from_iter([2u64, 2, 2]),

@@ -10,8 +10,8 @@
 //! the filter size, and `SumV2`, whose partial is a small
 //! `{sum, is_overflow, is_empty}` struct.
 //!
-//! Building the partials and converting them to scalars is setup, not part of the
-//! measurement.
+//! The merge cases build partials and convert them to scalars during setup. The separate
+//! `bloom_accumulate` case measures insertion of one primitive array into a fresh partial.
 
 #![expect(clippy::expect_used)]
 
@@ -21,6 +21,7 @@ use std::sync::LazyLock;
 use divan::Bencher;
 use divan::counter::ItemsCount;
 use mimalloc::MiMalloc;
+use vortex_aggregates::sum_v2::SumV2;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::VortexSessionExecute;
@@ -29,7 +30,6 @@ use vortex_array::aggregate_fn::AccumulatorRef;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::sum_v2::SumV2;
 use vortex_array::aggregate_fn::session::AggregateFnSession;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
@@ -120,6 +120,19 @@ fn merge_all(merged: &mut AccumulatorRef, scalars: &[Scalar]) {
     for scalar in scalars {
         merged.combine_partials(scalar).expect("combine partials");
     }
+}
+
+#[divan::bench]
+fn bloom_accumulate(bencher: Bencher) {
+    let array = zone_array(0);
+    bencher
+        .counter(ItemsCount::new(ZONE_LEN))
+        .with_inputs(|| (bloom_accumulator(256), SESSION.create_execution_ctx()))
+        .bench_local_refs(|(accumulator, ctx)| {
+            accumulator
+                .accumulate(&array, ctx)
+                .expect("accumulate zone");
+        });
 }
 
 #[divan::bench(args = BLOCK_COUNTS)]

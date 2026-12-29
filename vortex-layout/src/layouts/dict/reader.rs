@@ -19,19 +19,25 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::dtype::Nullability;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::ExactBoundExpr;
-use vortex_array::expr::bound::pack as bound_pack;
-use vortex_array::expr::root;
 use vortex_array::optimizer::ArrayOptimizer;
-use vortex_array::scalar_fn::is_negative_cost;
+use vortex_array::scalar_fn::builtin::cast::Cast;
+use vortex_array::scalar_fn::builtin::cast::cast_is_infallible_for_values;
 use vortex_error::SharedVortexResult;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
+use vortex_expr::BoundExpression;
+use vortex_expr::ExactBoundExpr;
+use vortex_expr::WeakBoundExprKey;
+use vortex_expr::bound::pack as bound_pack;
 use vortex_expr::direct_bound_annotations;
 use vortex_expr::label_bound_tree;
+use vortex_expr::root;
 use vortex_expr::transform::partition_bound_annotations;
+use vortex_expr::traversal::TraversalOrder;
+use vortex_expr::traversal::pre_order_visit_down;
+use vortex_functions::is_negative_cost;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -53,10 +59,9 @@ pub struct DictReader {
 
     /// Length of the values array
     values_len: usize,
-    /// Active dict values array shared across concurrent and overlapping readers of this chunk.
+    /// Only active readers or a split's filter pin own decoded dictionary values.
     values_array: WeakArraySlot,
-    /// Active expression evaluations on the values array shared across active readers.
-    values_evals: Mutex<Vec<(ExactBoundExpr, WeakArraySlot)>>,
+    values_evals: Mutex<Vec<(WeakBoundExprKey, WeakArraySlot)>>,
 
     values: LayoutReaderRef,
     codes: LayoutReaderRef,
@@ -95,7 +100,7 @@ impl DictReader {
             name,
             session,
             values_len,
-            values_array: WeakArraySlot::new(),
+            values_array: Default::default(),
             values_evals: Mutex::new(Vec::new()),
             values,
             codes,
@@ -141,13 +146,8 @@ impl DictReader {
             .boxed()
     }
 
-    fn values_eval(&self, expr: BoundExpression) -> WeakArrayFuture {
-        // This is unsound since we cannot be sure that all the values are referenced in the query
-        // after applying the filter, so if the expression is fallible this might fail when it
-        // shouldn't.
-        // TODO(joe): fixme
-
-        let key = ExactBoundExpr(expr.clone());
+    fn values_eval(&self, expr: &BoundExpression) -> WeakArrayFuture {
+        let key = WeakBoundExprKey::new(expr);
         let mut entries = self.values_evals.lock();
         let mut found = None;
         entries.retain(|(entry_key, slot)| {
@@ -170,6 +170,7 @@ impl DictReader {
         // Initialize while holding `entries` so another thread cannot prune the new slot as dead
         // before it transitions to `InFlight`. Lock order stays `values_evals` -> `slot` -> `values_array`.
         slot.get_or_init(|| {
+            let expr = expr.detach_identity();
             self.values_array_uncanonical()
                 .map(move |array| {
                     let array = array?.apply_bound(&expr)?;
@@ -178,6 +179,49 @@ impl DictReader {
                 .boxed()
         })
     }
+}
+
+/// Returns whether evaluating the function at `node` on every dictionary value gives the same rows
+/// as evaluating it on each row.
+///
+/// The values include entries that no selected row uses, so the function must not fail on any of
+/// them. A null code makes a null row without reading a value, so with nullable codes the function
+/// must also keep a null input null. A lossless, null-safe `cast` cannot fail, although its
+/// signature does not promise that.
+fn is_safe_on_values(node: &BoundExpression, nullable_codes: bool) -> bool {
+    let Some(scalar_fn) = node.as_scalar() else {
+        return true;
+    };
+
+    let signature = scalar_fn.signature();
+    if nullable_codes && !signature.is_strict() {
+        return false;
+    }
+    if signature.is_infallible() {
+        return true;
+    }
+    if !scalar_fn.is::<Cast>() {
+        return false;
+    }
+
+    let from = node.children()[0].dtype();
+    let to = node.dtype();
+    let null_safe = to.is_nullable() || !from.is_nullable();
+    null_safe && cast_is_infallible_for_values(from, to)
+}
+
+fn can_eval_filter_on_values(expr: &BoundExpression, nullable_codes: bool) -> bool {
+    let mut can_push = true;
+    pre_order_visit_down(expr, |node: &BoundExpression| {
+        can_push &= is_safe_on_values(node, nullable_codes);
+        Ok(if can_push {
+            TraversalOrder::Continue
+        } else {
+            TraversalOrder::Stop
+        })
+    })
+    .vortex_expect("bound expression traversal cannot fail");
+    can_push
 }
 
 // On expression pushdown, "inner" is packed as field with this name.
@@ -190,37 +234,46 @@ const PUSHDOWN_ANNOTATION: &str = "";
 /// right is the optional inner part that we want to apply to array before
 /// canonicalizing.
 ///
-/// We want to push to the array only if the expression has a negative cost, is infallible, and is
-/// strict. Strictness ensures dictionary null codes still force a null result after pushdown.
+/// A subexpression moves into the inner part only when it reads the root, its top function has a
+/// negative cost, and every function in it passes [`is_safe_on_values`]. A check of the top
+/// function alone would let a function below it fail on a value that no selected row uses.
 fn split_expression_for_pushdown(
     expr: &BoundExpression,
+    nullable_codes: bool,
 ) -> VortexResult<(BoundExpression, Option<BoundExpression>)> {
-    let references_root =
-        label_bound_tree(expr, BoundExpression::is_root, |acc, &child| acc | child);
+    // Label each subexpression with whether it reads the root and whether every function in it is
+    // safe to evaluate on every value.
+    let labels = label_bound_tree(
+        expr,
+        |node| (node.is_root(), is_safe_on_values(node, nullable_codes)),
+        |(references_root, safe), &(child_references_root, child_safe)| {
+            (references_root | child_references_root, safe & child_safe)
+        },
+    );
     let annotations = direct_bound_annotations(expr, |expr: &BoundExpression| {
         let Some(scalar_fn) = expr.as_scalar() else {
-            return vec![];
+            // The partitioning never visits a root below a pushed subexpression, so this only
+            // collects the roots that the outer part reads.
+            return vec![PUSHDOWN_ANNOTATION];
         };
-        let signature = scalar_fn.signature();
-        if signature.is_infallible()
-            && signature.is_strict()
-            && is_negative_cost(scalar_fn.id())
-            && references_root
-                .get(&ExactBoundExpr(expr.clone()))
-                .copied()
-                .unwrap_or(true)
-        {
+        let pushable = labels
+            .get(&ExactBoundExpr(expr.clone()))
+            .is_some_and(|&(references_root, safe)| references_root && safe);
+        if pushable && is_negative_cost(scalar_fn.id()) {
             vec![PUSHDOWN_ANNOTATION]
         } else {
             vec![]
         }
     });
     let partition = partition_bound_annotations(expr.clone(), annotations)?;
-    if partition.partitions.is_empty() {
-        Ok((partition.root, None))
-    } else {
-        debug_assert_eq!(1, partition.partitions.len());
-        Ok((partition.root, Some(partition.partitions[0].clone())))
+    debug_assert!(partition.partitions.len() <= 1);
+    match partition.partitions.first() {
+        // An inner part of only roots pushes no function, so it would wrap the values in a struct
+        // for nothing.
+        Some(inner) if !inner.children().iter().all(BoundExpression::is_root) => {
+            Ok((partition.root, Some(inner.clone())))
+        }
+        _ => Ok((expr.clone(), None)),
     }
 }
 
@@ -265,9 +318,6 @@ impl LayoutReader for DictReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<MaskFuture> {
-        // TODO(joe): fix up expr partitioning with fallibility and strictness annotations
-        let values_eval = self.values_eval(expr.clone());
-
         // We register interest on the entire codes row_range for now, there
         // is no straightforward shift into the codes domain we can do to the expression
         // without reading values.
@@ -277,6 +327,52 @@ impl LayoutReader for DictReader {
                 .projection_evaluation(row_range, &root, MaskFuture::new_true(mask.len()))?;
 
         let session = self.session.clone();
+
+        if !can_eval_filter_on_values(expr, self.codes.dtype().is_nullable()) {
+            // TODO(connor): Split an unsafe predicate as `split_expression_for_pushdown` splits a
+            // projection, so that its safe subexpressions still run once per value instead of once
+            // per row. This path evaluates the whole predicate on the rows today, so the next step
+            // is to evaluate the inner part on the values and the outer part on the selected rows.
+            let total_row_count = self.layout.row_count();
+            let is_full_range = row_range.start == 0 && row_range.end == total_row_count;
+            let layout_all_values_referenced = self.layout.has_all_values_referenced();
+            let values_eval = self.values_array();
+            let expr = expr.detach_identity();
+            return Ok(MaskFuture::new(mask.len(), async move {
+                let (codes, values) = try_join!(
+                    codes_eval,
+                    mark_pending_wait(values_eval).map_err(VortexError::from)
+                )?;
+                let mask = mask.await?;
+                if mask.all_false() {
+                    return Ok(mask);
+                }
+
+                let mut ctx = session.create_execution_ctx();
+                let selected = if mask.all_true() {
+                    if layout_all_values_referenced && is_full_range {
+                        // SAFETY: `codes` covers every row of an all-values-referenced layout
+                        // with no masked-out rows, so every dictionary value is referenced.
+                        unsafe {
+                            DictArray::new_unchecked(codes, values).set_all_values_referenced(true)
+                        }
+                        .into_array()
+                    } else {
+                        values.take(codes)?
+                    }
+                } else {
+                    values.take(codes.filter(mask.clone())?)?
+                };
+                let dict_mask = selected
+                    .apply_bound(&expr)?
+                    .fill_null(false)?
+                    .execute::<Mask>(&mut ctx)?;
+
+                Ok(mask.intersect_by_rank(&dict_mask))
+            }));
+        }
+
+        let values_eval = self.values_eval(expr);
 
         Ok(MaskFuture::new(mask.len(), async move {
             // Join on the I/O futures first, before the mask.
@@ -302,14 +398,14 @@ impl LayoutReader for DictReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<BoxFuture<'static, VortexResult<ArrayRef>>> {
-        // TODO: fix up expr partitioning with fallibility and strictness annotations
         let codes_root = root().bind(self.codes.dtype())?;
         let codes_eval = self
             .codes
             .projection_evaluation(row_range, &codes_root, mask)
             .map_err(|err| err.with_context("While evaluating projection on codes"))?;
 
-        let (expr_outer, expr_inner) = split_expression_for_pushdown(expr)?;
+        let (expr_outer, expr_inner) =
+            split_expression_for_pushdown(expr, self.codes.dtype().is_nullable())?;
 
         let values_eval: BoxFuture<'static, VortexResult<ArrayRef>> =
             if let Some(inner) = expr_inner {
@@ -335,21 +431,25 @@ impl LayoutReader for DictReader {
             } else {
                 self.values_array().map_err(VortexError::from).boxed()
             };
-        let all_values_referenced = self.layout.has_all_values_referenced();
+        let total_row_count = self.layout.row_count();
+        let is_full_range = row_range.start == 0 && row_range.end == total_row_count;
+        let layout_all_values_referenced = self.layout.has_all_values_referenced();
+        let session = self.session.clone();
         Ok(async move {
             let (values, codes) = try_join!(mark_pending_wait(values_eval), codes_eval)?;
 
-            // SAFETY: Layout was validated at write time.
-            //  * The codes dtype is guaranteed to be an integer type from the layout
-            //  * The codes child reader ensures the correct dtype.
-            //  * The layout stores `all_values_referenced` and if this is malicious then it must
-            //    only affect correctness not memory safety.
-            let array = unsafe {
-                DictArray::new_unchecked(codes, values)
-                    .set_all_values_referenced(all_values_referenced)
+            // `codes.len() == total_row_count` also rules out a selective mask on a full-range read.
+            let all_values_referenced = layout_all_values_referenced
+                && is_full_range
+                && codes.len() as u64 == total_row_count;
+
+            let mut dict = DictArray::try_new(codes, values)?;
+            if all_values_referenced {
+                // SAFETY: The layout metadata asserts all values are referenced. Per `DictData`,
+                // an inaccurate flag only affects semantics, never memory safety.
+                dict = unsafe { dict.set_all_values_referenced(true) };
             }
-            .into_array()
-            .optimize()?;
+            let array = dict.into_array().optimize_ctx(&session)?;
 
             array.apply_bound(&expr_outer)
         }
@@ -371,46 +471,67 @@ mod tests {
 
     use futures::FutureExt;
     use futures::channel::oneshot;
+    use futures::future;
     use futures::future::BoxFuture;
-    use futures::future::Shared;
+    use futures::future::Shared as SharedFuture;
+    use futures::join;
     use parking_lot::Mutex;
     use rstest::rstest;
+    use vortex_aggregates::min_max::min_max;
     use vortex_array::ArrayContext;
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray as _;
     use vortex_array::MaskFuture;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::aggregate_fn::NumericalAggregateOpts;
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::Dict;
+    use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
     use vortex_array::arrays::VarBinArray;
+    use vortex_array::arrays::VarBinViewArray;
+    use vortex_array::arrays::dict::DictArrayExt;
     use vortex_array::arrays::dict::DictArraySlotsExt;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::builtins::ArrayBuiltins;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldName;
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
     use vortex_array::dtype::StructFields;
-    use vortex_array::expr::BoundExpression;
-    use vortex_array::expr::Expression;
-    use vortex_array::expr::bound::pack as bound_pack;
-    use vortex_array::expr::byte_length;
-    use vortex_array::expr::cast;
-    use vortex_array::expr::eq;
-    use vortex_array::expr::get_item;
-    use vortex_array::expr::is_not_null;
-    use vortex_array::expr::like;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::pack;
-    use vortex_array::expr::root;
+    use vortex_array::scalar::NumericOperator;
+    use vortex_array::session::ArraySession;
     use vortex_array::validity::Validity;
     use vortex_btrblocks::BtrBlocksCompressorBuilder;
+    use vortex_buffer::BitBuffer;
+    use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
+    use vortex_expr::ArrayExprExt;
+    use vortex_expr::BoundExpression;
+    use vortex_expr::Expression;
+    use vortex_expr::bound::pack as bound_pack;
+    use vortex_expr::cast;
+    use vortex_expr::eq;
+    use vortex_expr::fill_null;
+    use vortex_expr::get_item;
+    use vortex_expr::gt;
+    use vortex_expr::is_not_null;
+    use vortex_expr::lit;
+    use vortex_expr::numeric;
+    use vortex_expr::pack;
+    use vortex_expr::root;
+    use vortex_functions::expr::byte_length;
+    use vortex_functions::expr::is_null;
+    use vortex_functions::expr::like;
     use vortex_io::runtime::Handle;
     use vortex_io::runtime::single::block_on;
+    use vortex_io::segments::SegmentFuture;
+    use vortex_io::segments::SegmentId;
+    use vortex_io::segments::SegmentSource;
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
@@ -420,16 +541,17 @@ mod tests {
     use crate::LayoutId;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
+    use crate::arrays::shared::Shared;
+    use crate::layouts::FilterArrayPin;
+    use crate::layouts::dict::DictLayout;
     use crate::layouts::dict::reader::PUSHDOWN_ANNOTATION;
+    use crate::layouts::dict::reader::can_eval_filter_on_values;
     use crate::layouts::dict::reader::split_expression_for_pushdown;
     use crate::layouts::dict::writer::DictLayoutOptions;
     use crate::layouts::dict::writer::DictStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::scan::split_gate::GatedSplit;
     use crate::scan::split_gate::SplitGate;
-    use crate::segments::SegmentFuture;
-    use crate::segments::SegmentId;
-    use crate::segments::SegmentSource;
     use crate::segments::TestSegments;
     use crate::segments::WaitMarkedSegmentSource;
     use crate::sequence::SequenceId;
@@ -744,32 +866,41 @@ mod tests {
         )
         .into_array();
 
-        let expected = array
-            .clone()
-            .apply(&byte_length(root()))
-            .unwrap()
-            .into_array();
+        let expressions = [
+            byte_length(root()),
+            // These read the root beside a pushed subexpression.
+            pack(
+                [("len", byte_length(root())), ("value", root())],
+                Nullability::NonNullable,
+            ),
+            pack(
+                [("len", byte_length(root())), ("null", is_null(root()))],
+                Nullability::NonNullable,
+            ),
+        ];
 
         block_on(|handle| async move {
             let session = session_with_handle(handle);
             let mut ctx = session.create_execution_ctx();
-            let (layout, segments) = write_dict_layout(array, &session).await;
+            let (layout, segments) = write_dict_layout(array.clone(), &session).await;
             assert_eq!(layout.encoding_id(), LayoutId::new("vortex.dict"));
             let reader = layout
                 .new_reader("".into(), segments, &session, &Default::default())
                 .unwrap();
-            let expression = byte_length(root()).bind(reader.dtype()).unwrap();
-            let actual = reader
-                .projection_evaluation(
-                    &(0..layout.row_count()),
-                    &expression,
-                    MaskFuture::new_true(layout.row_count().try_into().unwrap()),
-                )
-                .unwrap()
-                .await
-                .unwrap()
-                .into_array();
-            assert_arrays_eq!(actual, expected, &mut ctx);
+            for expression in expressions {
+                let expected = array.clone().apply(&expression).unwrap();
+                let expression = expression.bind(reader.dtype()).unwrap();
+                let actual = reader
+                    .projection_evaluation(
+                        &(0..layout.row_count()),
+                        &expression,
+                        MaskFuture::new_true(layout.row_count().try_into().unwrap()),
+                    )
+                    .unwrap()
+                    .await
+                    .unwrap();
+                assert_arrays_eq!(actual, expected, &mut ctx);
+            }
         })
     }
 
@@ -810,12 +941,13 @@ mod tests {
         Ok(())
     }
 
+    /// Splits `expr` bound to `dtype` for a dictionary with nullable codes, the strictest case.
     fn split_bound(
         expr: Expression,
         dtype: &DType,
     ) -> VortexResult<(BoundExpression, Option<BoundExpression>)> {
         let bound = expr.bind(dtype)?;
-        split_expression_for_pushdown(&bound)
+        split_expression_for_pushdown(&bound, true)
     }
 
     fn pushed_scope(inner: &BoundExpression) -> DType {
@@ -862,6 +994,29 @@ mod tests {
     }
 
     #[test]
+    fn split_expr_pushes_root_read_beside_pushdown() -> VortexResult<()> {
+        // The root that `value` reads is not below a pushed function, but the outer part can only
+        // read the pushed struct.
+        let expr = pack(
+            [("len", byte_length(root())), ("value", root())],
+            Nullability::NonNullable,
+        );
+        let dtype = DType::Utf8(Nullability::Nullable);
+        let (outer, inner) = split_bound(expr.clone(), &dtype)?;
+        let inner = inner.unwrap();
+        let expected_outer = pack(
+            [("len", pushed_ref(0)), ("value", pushed_ref(1))],
+            Nullability::NonNullable,
+        );
+        assert_eq!(outer, expected_outer.bind(&pushed_scope(&inner))?);
+        assert_eq!(
+            inner,
+            pushed_inner([byte_length(root()), root()]).bind(&dtype)?
+        );
+        test_apply(expr, outer, inner)
+    }
+
+    #[test]
     fn split_expr_no_pushdown() {
         // like is fallible, thus not pushed. lit() does not reference root()
         let expr = like(root(), lit("abc"));
@@ -871,12 +1026,425 @@ mod tests {
         assert_eq!(inner, None);
     }
 
+    #[test]
+    fn split_expr_pushes_lossless_cast_with_non_nullable_codes() -> VortexResult<()> {
+        // A cast that only widens nullability cannot fail, and no code is null.
+        let expr = byte_length(cast(root(), DType::Utf8(Nullability::Nullable)));
+        let dtype = DType::Utf8(Nullability::NonNullable);
+        let (outer, inner) = split_expression_for_pushdown(&expr.bind(&dtype)?, false)?;
+        let expected_inner = pushed_inner([expr]).bind(&dtype)?;
+        assert_eq!(outer, pushed_ref(0).bind(&pushed_scope(&expected_inner))?);
+        assert_eq!(inner, Some(expected_inner));
+        Ok(())
+    }
+
+    struct FailOnceSegmentSource {
+        inner: Arc<TestSegments>,
+        target: SegmentId,
+        calls: AtomicUsize,
+    }
+
+    impl SegmentSource for FailOnceSegmentSource {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            if id == self.target && self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return future::ready(Err(vortex_err!("transient dict values read error"))).boxed();
+            }
+            self.inner.request(id)
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "test-only id")]
+    async fn setup_fail_once_dict_reader(
+        input: ArrayRef,
+        session: &VortexSession,
+    ) -> VortexResult<(crate::LayoutReaderRef, Arc<FailOnceSegmentSource>)> {
+        let (layout, segments) = write_dict_layout(input, session).await;
+        assert_eq!(layout.encoding_id(), LayoutId::new("vortex.dict"));
+
+        let values_segment = layout
+            .slot(0)?
+            .ok_or_else(|| vortex_err!("dict layout missing values child"))?
+            .segment_ids()[0];
+        let source = Arc::new(FailOnceSegmentSource {
+            inner: segments,
+            target: values_segment,
+            calls: AtomicUsize::new(0),
+        });
+
+        let reader = layout.new_reader(
+            "dict".into(),
+            Arc::clone(&source) as Arc<dyn SegmentSource>,
+            session,
+            &Default::default(),
+        )?;
+        Ok((reader, source))
+    }
+
+    #[test]
+    fn transient_values_projection_recovers_and_caches_success() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let input = VarBinArray::from_iter(
+                [Some("abc"), Some("def"), None]
+                    .into_iter()
+                    .cycle()
+                    .take(120),
+                DType::Utf8(Nullability::Nullable),
+            )
+            .into_array();
+            let (reader, source) = setup_fail_once_dict_reader(input.clone(), &session).await?;
+            let expr = root().bind(reader.dtype())?;
+            let range = 0..reader.row_count();
+
+            assert!(
+                reader
+                    .projection_evaluation(&range, &expr, MaskFuture::new_true(input.len()))?
+                    .await
+                    .is_err()
+            );
+            assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+
+            // Concurrent retries share one successful load and cache it.
+            let fut1 =
+                reader.projection_evaluation(&range, &expr, MaskFuture::new_true(input.len()))?;
+            let fut2 =
+                reader.projection_evaluation(&range, &expr, MaskFuture::new_true(input.len()))?;
+            let (res1, res2) = join!(fut1, fut2);
+            let mut ctx = session.create_execution_ctx();
+            let live = res1?;
+            assert_arrays_eq!(live.clone(), input.clone(), &mut ctx);
+            assert_arrays_eq!(res2?, input.clone(), &mut ctx);
+            assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+
+            // Subsequent reads hit the cached successful values without another segment request.
+            let res3 = reader
+                .projection_evaluation(&range, &expr, MaskFuture::new_true(input.len()))?
+                .await?;
+            assert_arrays_eq!(res3, input, &mut ctx);
+            drop(live);
+            assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn transient_values_filter_recovers_on_same_expression() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let input = VarBinArray::from_iter(
+                [Some("abc"), Some("def"), None].into_iter().cycle().take(9),
+                DType::Utf8(Nullability::Nullable),
+            )
+            .into_array();
+            let (reader, source) = setup_fail_once_dict_reader(input, &session).await?;
+            let filter = eq(
+                root(),
+                lit(vortex_array::scalar::Scalar::utf8(
+                    "abc",
+                    Nullability::Nullable,
+                )),
+            )
+            .bind(reader.dtype())?;
+            let expected = Mask::from_iter([true, false, false].into_iter().cycle().take(9));
+
+            assert!(
+                reader
+                    .filter_evaluation(&(0..9), &filter, MaskFuture::new_true(9))?
+                    .await
+                    .is_err()
+            );
+            assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+
+            let pin = FilterArrayPin::new();
+            let retried = pin
+                .record(reader.filter_evaluation(&(0..9), &filter, MaskFuture::new_true(9))?)
+                .await?;
+            assert_eq!(retried, expected);
+            assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+
+            let cached = reader
+                .filter_evaluation(&(0..9), &filter, MaskFuture::new_true(9))?
+                .await?;
+            assert_eq!(cached, expected);
+            assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+            Ok(())
+        })
+    }
+
+    async fn write_flat_layout(
+        array: ArrayRef,
+        segments: &Arc<TestSegments>,
+        session: &VortexSession,
+    ) -> VortexResult<LayoutRef> {
+        let (ptr, eof) = SequenceId::root().split();
+        FlatLayoutStrategy::default()
+            .write_stream(
+                ArrayContext::empty().into(),
+                Arc::<TestSegments>::clone(segments),
+                array.to_array_stream().sequenced(ptr),
+                eof,
+                session,
+            )
+            .await
+    }
+
+    #[test]
+    fn projection_rejects_non_integer_codes_layout() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let values =
+                write_flat_layout(buffer![10i32, 20].into_array(), &segments, &session).await?;
+            let float_codes =
+                write_flat_layout(buffer![0.0f32, 1.0].into_array(), &segments, &session).await?;
+            let layout = DictLayout::new(values, float_codes).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+            let expr = root().bind(reader.dtype())?;
+            let err = reader
+                .projection_evaluation(&(0..2), &expr, MaskFuture::new_true(2))?
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("expected type: int"),
+                "unexpected error: {err}"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn subset_projection_clears_all_values_referenced() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let values =
+                write_flat_layout(buffer![10i32, 20, 30].into_array(), &segments, &session).await?;
+            let codes =
+                write_flat_layout(buffer![0u32, 0, 1, 2].into_array(), &segments, &session).await?;
+            let layout =
+                DictLayout::new_with_all_values_referenced(values, codes, true).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+            let expr = root().bind(reader.dtype())?;
+            let mut ctx = session.create_execution_ctx();
+
+            // Full-range, all-true read preserves `all_values_referenced = true`.
+            let full = reader
+                .projection_evaluation(&(0..4), &expr, MaskFuture::new_true(4))?
+                .await?;
+            assert!(full.as_::<Dict>().has_all_values_referenced());
+
+            // Sliced range read must not claim all values are referenced.
+            let sliced = reader
+                .projection_evaluation(&(0..2), &expr, MaskFuture::new_true(2))?
+                .await?;
+            assert!(!sliced.as_::<Dict>().has_all_values_referenced());
+            let sliced_mm = min_max(&sliced, &mut ctx, NumericalAggregateOpts::default())?
+                .expect("non-empty min_max");
+            assert_eq!(i32::try_from(&sliced_mm.min)?, 10);
+            assert_eq!(i32::try_from(&sliced_mm.max)?, 10);
+
+            // Selective mask over full range must not claim all values are referenced.
+            let mask = Mask::from_iter([true, true, false, false]);
+            let masked = reader
+                .projection_evaluation(&(0..4), &expr, MaskFuture::ready(mask))?
+                .await?;
+            assert!(!masked.as_::<Dict>().has_all_values_referenced());
+            let masked_mm = min_max(&masked, &mut ctx, NumericalAggregateOpts::default())?
+                .expect("non-empty min_max");
+            assert_eq!(i32::try_from(&masked_mm.min)?, 10);
+            assert_eq!(i32::try_from(&masked_mm.max)?, 10);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_shared_all_valid_dict_cast_terminates() -> VortexResult<()> {
+        let session = VortexSession::empty().with::<ArraySession>();
+        let mut ctx = session.create_execution_ctx();
+        let values = Shared::new(
+            BoolArray::new(
+                BitBuffer::from_iter([true, false, true]),
+                Validity::AllValid,
+            )
+            .into_array(),
+        )
+        .into_array();
+        let codes = buffer![0u8, 2, 0, 2].into_array();
+        let dict = DictArray::try_new(codes, values)?.into_array();
+        let mask = dict
+            .cast(DType::Bool(Nullability::NonNullable))?
+            .execute::<Mask>(&mut ctx)?;
+        assert_eq!(mask, Mask::new_true(4));
+        Ok(())
+    }
+
+    #[test]
+    fn test_dict_reader_filter_evaluation_skips_unreferenced_fallible_values() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let values =
+                write_flat_layout(buffer![0i32, 1, 2].into_array(), &segments, &session).await?;
+            let codes =
+                write_flat_layout(buffer![0u8, 1, 2, 1].into_array(), &segments, &session).await?;
+            let layout =
+                DictLayout::new_with_all_values_referenced(values, codes, true).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+
+            let predicate = gt(numeric(NumericOperator::Div, lit(12i32), root()), lit(0i32))
+                .bind(reader.dtype())?;
+
+            // Range 1..4 only references values 1 and 2, so the unused 0 must not trigger div-by-0.
+            let range_mask = reader
+                .filter_evaluation(&(1..4), &predicate, MaskFuture::new_true(3))?
+                .await?;
+            assert_eq!(range_mask, Mask::new_true(3));
+
+            // Full range with row 0 masked out must also skip the masked-out 0.
+            let input_mask = Mask::from_iter([false, true, true, true]);
+            let masked_result = reader
+                .filter_evaluation(&(0..4), &predicate, MaskFuture::ready(input_mask.clone()))?
+                .await?;
+            assert_eq!(masked_result, input_mask);
+            Ok(())
+        })
+    }
+
+    /// A negative-cost function over a child that is unsafe to evaluate on every value stays above
+    /// the dictionary, so the projection returns what evaluating each row returns.
+    #[rstest]
+    #[case::fallible_child(
+        // Rows 1..4 use only the values 1 and 2, so the unused 0 must not reach the division.
+        buffer![0i32, 1, 2].into_array(),
+        buffer![0u8, 1, 2, 1].into_array(),
+        1..4,
+        get_item(
+            "q",
+            pack(
+                [("q", numeric(NumericOperator::Div, lit(12i32), root()))],
+                Nullability::NonNullable,
+            ),
+        ),
+        buffer![12i32, 6, 12].into_array(),
+    )]
+    #[case::non_strict_child(
+        // `fill_null` gives the row of the null code a value, which a result on the values loses.
+        VarBinViewArray::from_iter_str(["a", "bc"]).into_array(),
+        PrimitiveArray::from_option_iter([Some(0u8), None, Some(1)]).into_array(),
+        0..3,
+        byte_length(fill_null(root(), lit("x"))),
+        buffer![1u64, 1, 2].into_array(),
+    )]
+    fn test_dict_reader_projection_keeps_unsafe_subtree_above_dictionary(
+        #[case] values: ArrayRef,
+        #[case] codes: ArrayRef,
+        #[case] row_range: Range<u64>,
+        #[case] expr: Expression,
+        #[case] expected: ArrayRef,
+    ) -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let mut ctx = session.create_execution_ctx();
+            let segments = Arc::new(TestSegments::default());
+            let values = write_flat_layout(values, &segments, &session).await?;
+            let codes = write_flat_layout(codes, &segments, &session).await?;
+            let layout =
+                DictLayout::new_with_all_values_referenced(values, codes, true).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+
+            let expr = expr.bind(reader.dtype())?;
+            let projected = reader
+                .projection_evaluation(&row_range, &expr, MaskFuture::new_true(expected.len()))?
+                .await?;
+            assert_arrays_eq!(projected, expected, &mut ctx);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_can_eval_filter_on_values_accepts_lossless_null_safe_casts() -> VortexResult<()> {
+        let non_null_i32 = DType::Primitive(PType::I32, Nullability::NonNullable);
+        let nullable_i32 = DType::Primitive(PType::I32, Nullability::Nullable);
+
+        // Widening cast keeps the cached per-value path.
+        let widening = gt(
+            cast(
+                root(),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            ),
+            lit(10i64),
+        )
+        .bind(&non_null_i32)?;
+        assert!(can_eval_filter_on_values(&widening, false));
+
+        // Narrowing cast is fallible and must take the active-row path.
+        let narrowing = gt(
+            cast(
+                root(),
+                DType::Primitive(PType::U8, Nullability::NonNullable),
+            ),
+            lit(10u8),
+        )
+        .bind(&non_null_i32)?;
+        assert!(!can_eval_filter_on_values(&narrowing, false));
+
+        // Nullable-to-non-nullable cast is fallible.
+        let drop_nulls = gt(
+            cast(
+                root(),
+                DType::Primitive(PType::I64, Nullability::NonNullable),
+            ),
+            lit(10i64),
+        )
+        .bind(&nullable_i32)?;
+        assert!(!can_eval_filter_on_values(&drop_nulls, false));
+
+        // A widening cast to a nullable dtype keeps a null code null, so nullable codes allow it.
+        let nullable_widening = gt(
+            cast(root(), DType::Primitive(PType::I64, Nullability::Nullable)),
+            lit(10i64),
+        )
+        .bind(&nullable_i32)?;
+        assert!(can_eval_filter_on_values(&nullable_widening, true));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_dict_reader_filter_evaluation_is_null_with_nullable_codes() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let values = write_flat_layout(buffer![7i32].into_array(), &segments, &session).await?;
+            let codes = write_flat_layout(
+                PrimitiveArray::from_option_iter([None, Some(0u8)]).into_array(),
+                &segments,
+                &session,
+            )
+            .await?;
+            let layout = DictLayout::new(values, codes).into_layout();
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+
+            let predicate = is_null(root()).bind(reader.dtype())?;
+            let result = reader
+                .filter_evaluation(&(0..2), &predicate, MaskFuture::new_true(2))?
+                .await?;
+            assert_eq!(result, Mask::from_iter([true, false]));
+            Ok(())
+        })
+    }
+
     /// Holds every segment read until the test releases them, standing in for a remote store.
     struct HeldSegments {
         inner: Arc<TestSegments>,
         /// The segment of every read requested so far.
         requested: Arc<Mutex<Vec<SegmentId>>>,
-        released: Shared<oneshot::Receiver<()>>,
+        released: SharedFuture<oneshot::Receiver<()>>,
     }
 
     impl SegmentSource for HeldSegments {

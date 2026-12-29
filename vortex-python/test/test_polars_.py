@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import math
 import os
-from datetime import UTC, date, datetime, time
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
+import numpy as np
 import polars as pl
 import pyarrow as pa
 import pytest
@@ -17,7 +18,7 @@ from polars.testing import assert_frame_equal
 
 import vortex as vx
 import vortex.expr as ve
-from vortex.polars_ import decompose_predicate, polars_to_vortex
+from vortex.polars_ import decompose_predicate, lazy_frame, polars_to_vortex
 
 
 @pytest.mark.parametrize(
@@ -52,8 +53,12 @@ def vxf(tmpdir_factory) -> vx.VortexFile:
     fname = tmpdir_factory.mktemp("data") / "polars_test.vortex"
 
     if not os.path.exists(fname):
-        a = pa.array([{"index": x, "value": math.sqrt(x)} for x in range(1_000_000)])
-        vx.io.write(vx.compress(vx.array(a)), str(fname))
+        indices = np.arange(1_000_000, dtype=np.int64)
+        a = pa.StructArray.from_arrays(
+            [pa.array(indices), pa.array(np.sqrt(indices))],
+            names=["index", "value"],
+        )
+        vx.io.write(vx.array(a), str(fname))
     return vx.open(str(fname), without_segment_cache=True)
 
 
@@ -83,8 +88,13 @@ def test_to_polars_with_projection_and_filter(vxf: vx.VortexFile) -> None:
 def test_polars_time_literals(tmp_path):
     frame = pl.DataFrame({"id": [0, 1, 2, 3], "x": [time(11), time(12), None, time(13)]})
     expr = pl.col("x") >= time(12)
+    array = vx.array(frame.to_arrow())
+    pushed, residual = decompose_predicate(expr, array)
+    assert pushed is not None
+    assert residual is None
+
     path = tmp_path / "time_literals.vortex"
-    vx.io.write(vx.array(frame.to_arrow()), str(path))
+    vx.io.write(array, str(path))
     expected_frame = frame.lazy().filter(expr).collect()
     actual = vx.open(str(path)).to_polars().filter(expr).collect()
     assert_frame_equal(actual, expected_frame)
@@ -169,8 +179,13 @@ def test_is_not_null_predicate_pushdown(tmp_path):
 def test_polars_date_literals(tmp_path):
     frame = pl.DataFrame({"id": [0, 1, 2, 3], "x": [date(2024, 1, 1), date(2024, 1, 2), None, date(2024, 1, 3)]})
     expr = pl.col("x") >= date(2024, 1, 2)
+    array = vx.array(frame.to_arrow())
+    pushed, residual = decompose_predicate(expr, array)
+    assert pushed is not None
+    assert residual is None
+
     path = tmp_path / "date_literals.vortex"
-    vx.io.write(vx.array(frame.to_arrow()), str(path))
+    vx.io.write(array, str(path))
     expected_frame = frame.lazy().filter(expr).collect()
     actual = vx.open(str(path)).to_polars().filter(expr).collect()
     assert_frame_equal(actual, expected_frame)
@@ -248,19 +263,28 @@ def test_polars_fill_null_string_literal(tmp_path):
     assert actual["id"].to_list() == [1]
 
 
-def test_datetime_predicate_pushdown(tmp_path):
+@pytest.mark.parametrize("unit", ["ms", "us"])
+@pytest.mark.parametrize("zone", ["UTC", "Europe/Amsterdam"])
+def test_datetime_predicate_pushdown(tmp_path, unit, zone):
     table = pa.table(
         {
             "id": [0, 1, 2],
             "value": pa.array(
-                [datetime(2026, 9, day, tzinfo=UTC) for day in [16, 17, 18]],
-                type=pa.timestamp("us", tz="UTC"),
+                [datetime(2026, 9, day, tzinfo=ZoneInfo(zone)) for day in [16, 17, 18]],
+                type=pa.timestamp(unit, tz=zone),
             ),
         }
     )
+    array = vx.array(table)
+    # Polars 1.x serializes this literal as a cast to a naive datetime followed by
+    # `replace_time_zone`, and Polars 2.x as a plain literal.
+    predicate = pl.col("value") >= pl.lit(datetime(2026, 9, 17, tzinfo=ZoneInfo(zone)), dtype=pl.Datetime(unit, zone))
+    pushed, residual = decompose_predicate(predicate, array)
+    assert pushed is not None
+    assert residual is None
+
     path = tmp_path / "datetimes.vortex"
-    vx.io.write(vx.array(table), str(path))
-    predicate = pl.col("value") >= datetime(2026, 9, 17, tzinfo=UTC)
+    vx.io.write(array, str(path))
     expected = pl.DataFrame(table).lazy().filter(predicate).collect()
     result = vx.open(str(path)).to_polars().filter(predicate).collect()
     assert_frame_equal(result, expected)
@@ -597,3 +621,125 @@ def test_to_polars_with_predicate_vortex_rejects(tmp_path, predicate):
     expected = pl.DataFrame(table).lazy().filter(predicate).collect()
     actual = vx.open(str(path)).to_polars().filter(predicate).collect()
     assert_frame_equal(actual, expected)
+
+
+# `vortex.enum`, which keeps the order of a Polars `Enum`, is in the unstable edition.
+UNSTABLE_EDITION = "unstable"
+ENUM = pl.Enum(["d", "c", "b", "a"])
+_POLARS_ENUM_ARROW_TYPE = pl.Series("e", ["d"], dtype=ENUM).to_arrow().type
+_NEEDS_ORDERED_POLARS_ENUM = pytest.mark.skipif(
+    not isinstance(_POLARS_ENUM_ARROW_TYPE, pa.DictionaryType) or not _POLARS_ENUM_ARROW_TYPE.ordered,
+    reason="Polars before 2.x exports Enum as an unordered Arrow dictionary",
+)
+
+
+def _enum_frame() -> pl.DataFrame:
+    # "b" is an unused variant.
+    e = pl.Series("e", ["c", "a", None, "d", "a"], dtype=ENUM)
+    return pl.DataFrame([e]).with_columns(struct=pl.struct("e"), list=pl.concat_list("e"))
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_polars_enum_round_trip(tmp_path):
+    path = str(tmp_path / "enum.vortex")
+    frame = _enum_frame()
+    table = frame.to_arrow()
+    vx.io.write(table, path, edition=UNSTABLE_EDITION)
+
+    lazy = vx.open(path).to_polars()
+    assert lazy.collect_schema() == frame.schema
+    assert_frame_equal(lazy.collect(), frame)
+    assert lazy.sort("e", nulls_last=True).collect()["e"].to_list() == ["d", "c", "a", "a", None]
+    predicate = pl.col("e") == "a"
+    pushed, residual = decompose_predicate(predicate, vx.array(table))
+    assert pushed is None
+    assert residual is not None and residual.meta.eq(predicate)
+    assert_frame_equal(lazy.filter(predicate).collect(), frame.filter(predicate))
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_polars_enum_projection_across_batches():
+    frame = _enum_frame()
+    array = vx.array(frame.to_arrow())
+    arrow = array.to_arrow_array(arrow_type=array.dtype.to_arrow_type(), combine_chunks=True)
+    assert isinstance(arrow, pa.StructArray)
+    table = pa.Table.from_batches([pa.RecordBatch.from_struct_array(arrow)])
+
+    def read(columns: list[str] | None, _predicate: ve.Expr | None, _limit: int | None) -> pa.RecordBatchReader:
+        projected = table if columns is None else table.select(columns)
+        return projected.to_reader(max_chunksize=2)
+
+    actual = lazy_frame(array.dtype, read).select("list", "e").collect()
+    assert_frame_equal(actual, frame.select("list", "e"))
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_polars_enum_in_map_round_trip(tmp_path):
+    path = str(tmp_path / "map.vortex")
+    items = pl.Series(["b", "a"], dtype=pl.Enum(["b", "a"])).to_arrow()
+    column = pa.MapArray.from_arrays(pa.array([0, 1, 2]), pa.array(["k1", "k2"]), items)
+    vx.io.write(pa.table({"m": column}), path, edition=UNSTABLE_EDITION)
+
+    frame = vx.open(path).to_polars().collect()
+    assert frame.schema["m"] == pl.Map(pl.String, pl.Enum(["b", "a"]))
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_write_enum_needs_unstable_edition(tmp_path):
+    path = tmp_path / "enum.vortex"
+    with pytest.raises(RuntimeError, match="vortex.enum not permitted by enabled editions"):
+        vx.io.write(_enum_frame().to_arrow(), str(path))
+    assert not path.exists()
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+@pytest.mark.parametrize("variants", [["d", "é;z", ""], []], ids=["with-variants", "no-variants"])
+def test_polars_empty_enum_round_trip(tmp_path, variants):
+    path = str(tmp_path / "enum.vortex")
+    column = pl.Series("e", ["d"] if variants else [None], dtype=pl.Enum(variants))
+    frame = pl.DataFrame([column]).with_columns(struct=pl.struct("e"), list=pl.concat_list("e")).head(0)
+    table = frame.to_arrow()
+    assert table.to_batches() == []
+
+    vx.io.write(table, path, edition=UNSTABLE_EDITION)
+
+    file = vx.open(path)
+    assert b"_PL_ENUM_VALUES2" not in (file.to_arrow().schema.field("e").metadata or {})
+    assert_frame_equal(file.to_polars().collect(), frame)
+
+
+@pytest.mark.parametrize("metadata", [None, b"1;\xc3\xa9"], ids=["missing", "mid-code-point"])
+def test_write_empty_ordered_dictionary_requires_valid_enum_metadata(tmp_path, metadata):
+    field = pa.field("e", pa.dictionary(pa.uint8(), pa.string(), ordered=True))
+    if metadata is not None:
+        field = field.with_metadata({b"_PL_ENUM_VALUES2": metadata})
+    reader = pa.RecordBatchReader.from_batches(pa.schema([field]), [])
+    path = tmp_path / "enum.vortex"
+
+    with pytest.raises(ValueError, match="_PL_ENUM_VALUES2"):
+        vx.io.write(reader, str(path), edition=UNSTABLE_EDITION)
+    assert not path.exists()
+
+
+def test_write_uses_dictionary_values_when_stream_has_an_empty_batch(tmp_path):
+    path = str(tmp_path / "enum.vortex")
+    column = pa.DictionaryArray.from_arrays(pa.array([], type=pa.uint8()), pa.array(["z", "a"]), ordered=True)
+    field = pa.field("e", column.type, metadata={b"_PL_ENUM_VALUES2": b"invalid"})
+    schema = pa.schema([field])
+    batch = pa.RecordBatch.from_arrays([column], schema=schema)
+    reader = pa.RecordBatchReader.from_batches(schema, [batch])
+
+    vx.io.write(reader, path, edition=UNSTABLE_EDITION)
+
+    actual = vx.open(path).to_polars().collect()
+    expected = pl.DataFrame(schema={"e": pl.Enum(["z", "a"])})
+    assert_frame_equal(actual, expected)
+
+
+@_NEEDS_ORDERED_POLARS_ENUM
+def test_write_enum_batches_with_different_variants_fails(tmp_path):
+    first = pa.table({"e": pl.Series(["d"], dtype=pl.Enum(["d", "c"])).to_arrow()})
+    second = pa.table({"e": pl.Series(["c"], dtype=pl.Enum(["c", "d"])).to_arrow()})
+    reader = pa.RecordBatchReader.from_batches(first.schema, [*first.to_batches(), *second.to_batches()])
+    with pytest.raises(RuntimeError, match="same dictionary values in every batch"):
+        vx.io.write(reader, str(tmp_path / "enum.vortex"), edition=UNSTABLE_EDITION)
