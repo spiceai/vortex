@@ -42,6 +42,8 @@ permissions:
 
 jobs:
   prepare:
+    # Releases, and the dry run at the tip of `develop`, belong to the upstream repository.
+    if: github.repository == 'vortex-data/vortex'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:

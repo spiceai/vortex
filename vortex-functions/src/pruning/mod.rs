@@ -300,16 +300,29 @@ const MAX_LIST_ELEMENT_FALSIFICATIONS: usize = 16;
 /// range lookup, such as dates and decimals. More gaps than this are sampled evenly.
 const MAX_GAP_TERMS: usize = 31;
 
-/// The distinct non-null elements in ascending order, or `None` when there are none or two
-/// elements are unordered.
+/// The distinct non-null elements in ascending order, or `None` when there are none. Their type
+/// must be [totally ordered](is_totally_ordered).
 fn sorted_non_null(elements: &[Scalar]) -> Option<Vec<&Scalar>> {
     let mut sorted: Vec<_> = elements.iter().filter(|value| !value.is_null()).collect();
     sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    let ordered = sorted
-        .windows(2)
-        .all(|pair| pair[0].partial_cmp(pair[1]).is_some());
     sorted.dedup();
-    (ordered && !sorted.is_empty()).then_some(sorted)
+    (!sorted.is_empty()).then_some(sorted)
+}
+
+/// Whether any two non-null values of `dtype` compare, which sorting them relies on. Two union
+/// values with different tags, for example, do not.
+fn is_totally_ordered(dtype: &DType) -> bool {
+    match dtype {
+        DType::Bool(_)
+        | DType::Primitive(..)
+        | DType::Decimal(..)
+        | DType::Utf8(_)
+        | DType::Binary(_)
+        | DType::FixedSizeBinary(..) => true,
+        DType::List(element, _) | DType::FixedSizeList(element, ..) => is_totally_ordered(element),
+        DType::Extension(ext) => is_totally_ordered(ext.storage_dtype()),
+        _ => false,
+    }
 }
 
 /// The smallest and largest non-null elements, or `None` when there are none or two elements
@@ -420,6 +433,7 @@ fn list_contains_falsify<P: NonNanProof>(
         let values = SortedValues::new(list.element_dtype().clone(), elements);
         Some(SetDisjoint.try_new_bound_expr(values, [value_min.clone(), value_max.clone()])?)
     } else if stat_compare_mode.is_total_order()
+        && is_totally_ordered(list.element_dtype())
         && let Some(sorted) = sorted_non_null(&elements)
     {
         let below = |v: &Scalar| cmp(CompareOperator::Lt, value_max.clone(), lit(v.clone()));

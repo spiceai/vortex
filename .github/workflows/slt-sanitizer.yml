@@ -41,7 +41,7 @@ jobs:
   slt:
     name: "SLT with ${{ matrix.sanitizer }}"
     needs: duckdb-mirror
-    if: "!cancelled() && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')"
+    if: "!cancelled() && github.repository == 'vortex-data/vortex' && (needs.duckdb-mirror.result == 'success' || needs.duckdb-mirror.result == 'skipped')"
     strategy:
       fail-fast: false
       matrix:
