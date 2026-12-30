@@ -13,9 +13,9 @@
 //! width of precision `p` is the smallest width that holds `10^p - 1`, so every value of a narrower
 //! signed integer fits the precision. The same is true when the parts span fewer bits than the
 //! canonical width, such as an `i64` MSP with no lower parts at precision 19, or one lower part at
-//! precision 39. Decoding sign-extends such values to the canonical width. So the MSP never needs a
-//! range scan, and its `Widen` does not need to record a precision. Operations work on the parts
-//! when possible, and decoding produces the canonical decimal array only when a consumer needs it.
+//! precision 39. A lone narrow MSP can share its buffer under a decimal [`Widen`] when cached bounds
+//! or a scan show that its valid values and scale fit a decimal at the stored width. Otherwise
+//! decoding sign-extends directly to the canonical width.
 //!
 //! The wire stores the child of an MSP `Widen`, so older readers need no new format. Readers wrap
 //! a narrower stored MSP without scanning. Only a wider legacy MSP needs a host copy, which fails

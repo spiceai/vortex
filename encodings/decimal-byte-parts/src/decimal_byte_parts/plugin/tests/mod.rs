@@ -486,6 +486,8 @@ fn legacy_msp_widths(
     );
     let stored_is_narrower = stored_ptype.byte_width() < logical_ptype.byte_width();
     assert_eq!(array.msp().is::<Widen>(), stored_is_narrower);
+    let assembled = decoded.clone().execute_until::<Widen>(&mut ctx)?;
+    assert_eq!(assembled.is::<Widen>(), stored_is_narrower);
     let written = session
         .array_serialize(&decoded)?
         .vortex_expect("byte parts arrays are serializable");

@@ -19,10 +19,18 @@ use itertools::Itertools;
 use num_traits::AsPrimitive;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
+use vortex_array::IntoArray;
+use vortex_array::arrays::Constant;
+use vortex_array::arrays::Decimal;
 use vortex_array::arrays::DecimalArray;
+use vortex_array::arrays::Dict;
+use vortex_array::arrays::DictArray;
 use vortex_array::arrays::Widen;
+use vortex_array::arrays::WidenArray;
+use vortex_array::arrays::dict::DictArraySlotsExt;
 use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::dtype::BigCast;
+use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::DecimalType;
 use vortex_array::dtype::NativeDecimalType;
@@ -31,6 +39,7 @@ use vortex_error::VortexResult;
 use vortex_error::vortex_err;
 use vortex_mask::AllOr;
 use vortex_mask::Mask;
+use vortex_scan::arrays::shared::Shared;
 
 use crate::null_buffer::to_null_buffer;
 
@@ -46,6 +55,39 @@ pub(super) fn to_arrow_decimal(
             data_type
         )
     })?;
+
+    // Widen a small canonical dictionary before gathering. Its 16-byte entries cost less
+    // than an 8-byte intermediate per row. Leave encoded values to their own take kernels.
+    if matches!(data_type, DataType::Decimal128(..))
+        && decimal_dtype.canonical_values_type() == DecimalType::I64
+        && let Some(dict) = array.as_opt::<Dict>()
+        && !dict.values().is_empty()
+        && dict.values().len() < dict.len() / 2
+        && (dict.values().is::<Decimal>()
+            || (dict.values().is::<Shared>() && !dict.codes().dtype().is_nullable()))
+        && dict.values().is_host()
+    {
+        // Shared canonicalizes the whole dictionary after executing the codes. Constant
+        // or all-null codes can skip that work, so preserve those shortcuts.
+        let codes = if dict.values().is::<Shared>() {
+            dict.codes().clone().execute_until::<Constant>(ctx)?
+        } else {
+            dict.codes().clone()
+        };
+        if !codes.is::<Constant>() {
+            let wide = DType::Decimal(
+                DecimalDType::new(i128::MAX_PRECISION, decimal_dtype.scale()),
+                dict.values().dtype().nullability(),
+            );
+            let values = WidenArray::try_new(dict.values().clone(), wide)?
+                .into_array()
+                .execute::<DecimalArray>(ctx)?;
+            let gathered = DictArray::try_new(codes, values.into_array())?
+                .into_array()
+                .execute::<DecimalArray>(ctx)?;
+            return to_arrow_decimal128(gathered, decimal_dtype, ctx);
+        }
+    }
 
     // A `Widen` holds the same values in a narrower child. Exporting the child copies each value
     // once, into the Arrow width. Executing the `Widen` first would also copy each value into the
@@ -276,25 +318,41 @@ mod tests {
     use vortex_array::ArrayRef;
     use vortex_array::IntoArray;
     use vortex_array::VortexSessionExecute;
+    use vortex_array::arrays::Decimal;
     use vortex_array::arrays::DecimalArray;
+    use vortex_array::arrays::DictArray;
+    use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
+    use vortex_array::arrays::Widen;
     use vortex_array::arrays::WidenArray;
+    use vortex_array::arrays::decimal::DecimalArrayExt;
+    use vortex_array::arrays::widen::WidenArraySlotsExt;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::DecimalDType;
     use vortex_array::dtype::DecimalType;
     use vortex_array::dtype::NativeDecimalType;
+    use vortex_array::dtype::PType;
+    use vortex_array::test_harness::trace::trace_op;
     use vortex_array::validity::Validity;
     use vortex_buffer::Buffer;
     use vortex_buffer::buffer;
+    use vortex_decimal_byte_parts::DecimalByteParts;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_mask::Mask;
+    use vortex_scan::arrays::shared;
+    use vortex_scan::arrays::shared::Shared;
     use vortex_session::VortexSession;
 
     use super::narrow_values;
     use crate::ExecuteArrowExt;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        vortex_decimal_byte_parts::initialize(&session);
+        shared::initialize(&session);
+        session
+    });
 
     /// Checks the concrete Arrow array type and compares its dtype, values, and nulls.
     #[track_caller]
@@ -358,6 +416,136 @@ mod tests {
             Decimal128Array::from(vec![1, 2, 3, 4, 5]).with_precision_and_scale(19, 2)?,
         );
 
+        Ok(())
+    }
+
+    #[rstest]
+    fn test_decimal128_widens_dictionary_before_take(
+        #[values(false, true)] shared: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DecimalDType::new(15, 2);
+        let (values, codes) = if shared {
+            // The file reader shares encoded dictionary values and stores nulls in the values.
+            let stored = PrimitiveArray::from_option_iter([Some(-123i16), None, Some(456)]);
+            let logical = DType::Primitive(PType::I64, stored.dtype().nullability());
+            let msp = WidenArray::from_stored_integer(stored.into_array(), logical)?;
+            let parts = DecimalByteParts::try_new(msp, dtype)?.into_array();
+            (
+                Shared::new(parts).into_array(),
+                Buffer::from([2u8, 1, 1, 0].repeat(32)).into_array(),
+            )
+        } else {
+            let values = DecimalArray::from_option_iter([Some(-123i64), None, Some(456)], dtype);
+            let codes =
+                PrimitiveArray::from_option_iter([Some(2u8), None, Some(1), Some(0)].repeat(32));
+            (values.into_array(), codes.into_array())
+        };
+        let dict = DictArray::try_new(codes, values)?;
+        let field = Field::new("", DataType::Decimal128(15, 2), true);
+        let traced = trace_op(|| dict.execute_arrow(Some(&field), &mut ctx))?;
+        assert_arrow_eq(
+            &traced.output,
+            Decimal128Array::from([Some(456), None, None, Some(-123)].repeat(32))
+                .with_precision_and_scale(15, 2)?,
+        );
+        let trace = traced.trace.to_string();
+        assert!(
+            trace.contains(
+                "vortex.dict(decimal(38,2)?, len=128) child=vortex.decimal(decimal(38,2)?, len=3)"
+            ),
+            "{trace}"
+        );
+        Ok(())
+    }
+
+    /// Dictionaries that the early widening skips export the same rows through their own kernels.
+    #[rstest]
+    #[case::large_dictionary(15, false, vec![Some(1u8), Some(0), Some(1)])]
+    #[case::canonical_i128(38, false, [Some(1u8), Some(0)].repeat(8))]
+    #[case::shared_with_nullable_codes(15, true, [Some(1u8), None].repeat(8))]
+    fn test_decimal128_dictionary_without_early_widening(
+        #[case] precision: u8,
+        #[case] shared: bool,
+        #[case] codes: Vec<Option<u8>>,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let distinct = [-123i64, 456];
+        let expected = codes
+            .iter()
+            .map(|code| code.map(|code| i128::from(distinct[usize::from(code)])))
+            .collect::<Decimal128Array>()
+            .with_precision_and_scale(precision, 2)?;
+        let values = DecimalArray::from_iter(distinct, DecimalDType::new(precision, 2));
+        let values = if shared {
+            Shared::new(values.into_array()).into_array()
+        } else {
+            values.into_array()
+        };
+        let codes = if codes.iter().all(Option::is_some) {
+            PrimitiveArray::from_iter(codes.into_iter().flatten())
+        } else {
+            PrimitiveArray::from_option_iter(codes)
+        };
+        let dict = DictArray::try_new(codes.into_array(), values)?;
+        let field = Field::new("", DataType::Decimal128(precision, 2), true);
+        let traced = trace_op(|| dict.execute_arrow(Some(&field), &mut ctx))?;
+        assert_arrow_eq(&traced.output, expected);
+        if precision < 38 {
+            let trace = traced.trace.to_string();
+            assert!(!trace.contains("decimal(38,2)"), "{trace}");
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    fn test_narrow_byte_parts_to_decimal128(
+        #[values(false, true)] nullable: bool,
+        #[values(false, true)] dictionary: bool,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let dtype = DecimalDType::new(15, 2);
+        let field = Field::new("", DataType::Decimal128(15, 2), nullable);
+        let validity = if nullable {
+            Validity::from_iter([true, false, true])
+        } else {
+            Validity::NonNullable
+        };
+        let logical = DType::Primitive(PType::I64, validity.nullability());
+        let stored = PrimitiveArray::new(buffer![-12345i32, 0, 67890], validity.clone());
+        let msp = WidenArray::from_stored_integer(stored.into_array(), logical)?;
+        let parts = DecimalByteParts::try_new(msp, dtype)?.into_array();
+        let canonical = DecimalArray::new(buffer![-12345i64, 0, 67890], dtype, validity, &mut ctx);
+
+        let (inputs, expected) = if dictionary {
+            let codes = if nullable {
+                PrimitiveArray::from_option_iter([Some(2u8), None, Some(1), Some(0)]).into_array()
+            } else {
+                buffer![2u8, 2, 1, 0].into_array()
+            };
+            let take =
+                |values| DictArray::try_new(codes.clone(), values).map(IntoArray::into_array);
+            let widened = parts.clone().execute_until::<Widen>(&mut ctx)?;
+            let expected = take(canonical.into_array())?.execute::<DecimalArray>(&mut ctx)?;
+            (vec![take(parts)?, take(widened)?], expected)
+        } else {
+            (vec![parts], canonical)
+        };
+        let expected = expected
+            .into_array()
+            .execute_arrow(Some(&field), &mut ctx)?;
+        for input in inputs {
+            let traced = trace_op(|| input.clone().execute_arrow(Some(&field), &mut ctx))?;
+            assert_eq!(&traced.output, &expected);
+            let trace = traced.trace.to_string();
+            assert!(!trace.contains("vortex.decimal(decimal(15,2)"), "{trace}");
+
+            // Arrow stops here. Executing to a canonical decimal first would allocate an i64 buffer.
+            let decoded = input.execute_until::<Widen>(&mut ctx)?;
+            assert!(decoded.is::<Widen>(), "got {}", decoded.encoding_id());
+            let child = decoded.as_::<Widen>().values().clone();
+            assert_eq!(child.as_::<Decimal>().values_type(), DecimalType::I32);
+        }
         Ok(())
     }
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! Device reads preserve narrow and equal-width MSPs and reject wider legacy storage.
+//! Device reads preserve narrow and equal-width MSPs and reject wider legacy storage. Assembly
+//! does not defer widening when the validity is on a device.
 
 use std::any::Any;
 use std::future::Future;
@@ -11,12 +12,18 @@ use std::sync::Arc;
 
 use rstest::rstest;
 use vortex_array::IntoArray;
+use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
+use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::Primitive;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::Widen;
 use vortex_array::arrays::WidenArray;
+use vortex_array::arrays::decimal::DecimalArrayExt;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::buffer::DeviceBuffer;
 use vortex_array::dtype::DecimalDType;
+use vortex_array::dtype::DecimalType;
 use vortex_array::dtype::PType;
 use vortex_array::validity::Validity;
 use vortex_buffer::Alignment;
@@ -94,6 +101,28 @@ fn read_device_msp(#[case] precision: u8, #[case] accepted: bool) -> VortexResul
     } else {
         assert!(result.is_err_and(|error| error.to_string().contains("must be in host memory")));
     }
+
+    Ok(())
+}
+
+#[test]
+fn device_validity_assembles_canonical_values() -> VortexResult<()> {
+    let bits = BoolArray::new_handle(
+        BufferHandle::new_device(Arc::new(TestDeviceBuffer(ByteBuffer::from(vec![0b101u8])))),
+        0,
+        3,
+        Validity::NonNullable,
+    );
+    let msp = PrimitiveArray::new(buffer![99i32, 0, -99], Validity::Array(bits.into_array()))
+        .into_array();
+    let array = deserialize_stored_msp(msp, DecimalDType::new(18, 0), &session())?;
+
+    let mut ctx = session().create_execution_ctx();
+    let assembled = array.execute_until::<Widen>(&mut ctx)?;
+    assert!(!assembled.is::<Widen>());
+    let decimal = assembled.execute::<DecimalArray>(&mut ctx)?;
+    assert_eq!(decimal.values_type(), DecimalType::I64);
+    assert_eq!(decimal.buffer::<i64>().as_slice(), &[99, 0, -99]);
 
     Ok(())
 }
