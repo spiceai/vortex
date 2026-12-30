@@ -16,6 +16,7 @@ pub mod date_at_time;
 pub mod datetime;
 pub mod expr;
 pub mod replace_time_zone;
+mod stats;
 pub mod timestamp_to_date;
 pub mod timestamp_to_time;
 
@@ -30,6 +31,7 @@ use crate::datetime::Date;
 use crate::datetime::Duration;
 use crate::datetime::Time;
 use crate::datetime::Timestamp;
+use crate::stats::TemporalStatDerivation;
 
 /// Register temporal dtypes, functions, and storage-ordered aggregates with a session.
 pub fn initialize(session: &VortexSession) {
@@ -57,9 +59,10 @@ pub fn initialize(session: &VortexSession) {
         const { &convert_time_zone::ExtensionConvertTimeZoneRule },
     );
 
-    session
-        .stats()
-        .register_stat_derivation(convert_time_zone::ConvertTimeZoneStatDerivation);
+    let stats = session.stats();
+    stats.register_stat_derivation(convert_time_zone::ConvertTimeZoneStatDerivation);
+    stats.register_stat_derivation(TemporalStatDerivation::DateAtTime);
+    stats.register_stat_derivation(TemporalStatDerivation::ExtStorage);
 }
 
 #[cfg(any(test, feature = "_test-harness-hegel"))]
