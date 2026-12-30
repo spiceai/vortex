@@ -186,7 +186,7 @@ fn input_units(date: &DType, time: &DType) -> VortexResult<(TimeUnit, TimeUnit)>
     Ok((date, time))
 }
 
-fn combine_counts(
+pub(super) fn combine_counts(
     date: i64,
     date_unit: TimeUnit,
     time: i64,

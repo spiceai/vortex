@@ -8,22 +8,36 @@ use std::sync::Arc;
 
 use prost::Message;
 use rstest::rstest;
+use vortex_aggregates::all_non_null::AllNonNull;
+use vortex_aggregates::all_null::AllNull;
 use vortex_array::ArrayContext;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnRef;
+use vortex_array::aggregate_fn::AggregateFnVTableExt;
+use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::dtype::DType;
+use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::dtype::extension::ForeignExtDType;
+use vortex_array::scalar::Scalar;
 use vortex_array::stats::Stat;
 use vortex_array::test_harness::check_metadata;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_expr::Expression;
 use vortex_expr::and;
+use vortex_expr::cast;
+use vortex_expr::eq;
+use vortex_expr::gt;
 use vortex_expr::gt_eq;
+use vortex_expr::is_not_null;
 use vortex_expr::lit;
 use vortex_expr::lt;
 use vortex_expr::root;
+use vortex_expr::stats::derive::stat_expr;
+use vortex_functions::expr::ext_storage;
 use vortex_io::runtime::Handle;
 use vortex_io::runtime::single::block_on;
 use vortex_io::session::RuntimeSession;
@@ -31,7 +45,17 @@ use vortex_io::session::RuntimeSessionExt;
 use vortex_mask::Mask;
 use vortex_scan::execution::zone_map::aggregate_stats_table_dtype;
 use vortex_session::VortexSession;
+use vortex_session::registry::CachedId;
 use vortex_session::registry::ReadContext;
+use vortex_temporal::arrays::TemporalArray;
+use vortex_temporal::datetime::Date;
+use vortex_temporal::datetime::TemporalRounding;
+use vortex_temporal::datetime::Time;
+use vortex_temporal::datetime::TimeUnit;
+use vortex_temporal::datetime::Timestamp;
+use vortex_temporal::datetime::TimestampOptions;
+use vortex_temporal::expr::change_time_unit;
+use vortex_temporal::expr::date_at_time;
 
 use crate::LayoutBuildContext;
 use crate::LayoutDeserialization;
@@ -431,6 +455,215 @@ fn session_with_handle(handle: Handle) -> VortexSession {
         .with::<LayoutSession>()
         .with::<RuntimeSession>()
         .with_handle(handle)
+}
+
+fn assert_only_middle_zone(input: impl IntoArray, filter: Expression) -> VortexResult<()> {
+    let input = input.into_array();
+    block_on(|handle| async move {
+        let session = session_with_handle(handle);
+        vortex_functions::initialize(&session);
+        vortex_temporal::initialize(&session);
+        let segments = Arc::new(TestSegments::default());
+        let strategy = ZonedStrategy::new(
+            ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
+            FlatLayoutStrategy::default(),
+            ZonedLayoutOptions::with_one_default_zone(NonZeroU32::new(2).vortex_expect("nonzero")),
+        );
+        let (ptr, eof) = SequenceId::root().split();
+        let len = input.len();
+        let layout = strategy
+            .write_stream(
+                ArrayContext::empty().into(),
+                Arc::<TestSegments>::clone(&segments),
+                input.to_array_stream().sequenced(ptr),
+                eof,
+                &session,
+            )
+            .await?;
+        let reader = layout.new_reader("".into(), segments, &session, &Default::default())?;
+        let filter = filter.bind(reader.dtype())?;
+        let kept = reader
+            .pruning_evaluation(&(0..layout.row_count()), &filter, Mask::new_true(len))?
+            .await?;
+        assert_eq!(
+            kept,
+            Mask::from_iter([false, false, true, true, false, false])
+        );
+        Ok(())
+    })
+}
+
+fn timestamp(value: i64, unit: TimeUnit) -> Expression {
+    lit(Scalar::extension::<Timestamp>(
+        TimestampOptions { unit, tz: None },
+        Scalar::from(value),
+    ))
+}
+
+fn at_hour(hour: i32, unit: TimeUnit) -> Expression {
+    let time = Scalar::extension::<Time>(TimeUnit::Seconds, Scalar::from(hour * 3600));
+    date_at_time(root(), lit(time), unit)
+}
+
+#[test]
+fn cast_stats_date_at_time() -> VortexResult<()> {
+    let input = TemporalArray::new_date(
+        PrimitiveArray::from_iter(-2i32..4).into_array(),
+        TimeUnit::Days,
+    );
+    let unit = TimeUnit::Seconds;
+    let filter = eq(at_hour(12, unit), timestamp(129_600, unit));
+    assert_only_middle_zone(input, filter)
+}
+
+#[test]
+fn cast_stats_date_overflow_keeps_only_the_unknown_zone() -> VortexResult<()> {
+    // 9999-12-31 fits in days but overflows a nanosecond timestamp.
+    let days = PrimitiveArray::from_iter([-2i32, -1, 0, 2_932_896, 1, 2]);
+    let input = TemporalArray::new_date(days.into_array(), TimeUnit::Days);
+    let unit = TimeUnit::Nanoseconds;
+    let filter = gt(at_hour(0, unit), timestamp(3 * unit.units_per_day(), unit));
+    assert_only_middle_zone(input, filter)
+}
+
+#[test]
+fn cast_stats_first_microsecond_day() -> VortexResult<()> {
+    // On the first partial day, 23:00 fits even though midnight does not.
+    let first = -106_751_992i32;
+    let days = PrimitiveArray::from_iter([first, first, first - 1, first - 1, 0, 1]);
+    let input = TemporalArray::new_date(days.into_array(), TimeUnit::Days);
+    let unit = TimeUnit::Microseconds;
+    let filter = lt(at_hour(23, unit), timestamp(i64::MIN + 1, unit));
+    assert_only_middle_zone(input, filter)
+}
+
+#[test]
+fn cast_stats_rounding_to_midnight() -> VortexResult<()> {
+    let counts = PrimitiveArray::from_iter([0i32, 1, 2, 86_399_500, 3, 4]);
+    let input = TemporalArray::new_time(counts.into_array(), TimeUnit::Milliseconds);
+    let seconds = change_time_unit(
+        root(),
+        TimeUnit::Seconds,
+        TemporalRounding::NearestTiesAwayFromZero,
+    );
+    let filter = gt(
+        seconds,
+        lit(Scalar::extension::<Time>(
+            TimeUnit::Seconds,
+            Scalar::from(1i32),
+        )),
+    );
+    assert_only_middle_zone(input, filter)
+}
+
+#[test]
+fn cast_stats_date_outside_day_storage() -> VortexResult<()> {
+    let day = TimeUnit::Milliseconds.units_per_day();
+    let counts = PrimitiveArray::from_iter([0i64, day, 0, (i64::from(i32::MAX) + 1) * day, 0, day]);
+    let input = TemporalArray::new_date(counts.into_array(), TimeUnit::Milliseconds);
+    let days = change_time_unit(root(), TimeUnit::Days, TemporalRounding::Floor);
+    let filter = gt(
+        days,
+        lit(Scalar::extension::<Date>(
+            TimeUnit::Days,
+            Scalar::from(1i32),
+        )),
+    );
+    assert_only_middle_zone(input, filter)
+}
+
+#[test]
+fn cast_stats_change_time_unit() -> VortexResult<()> {
+    let counts = PrimitiveArray::from_iter([-2000i64, -1500, -1, 25, 1500, 2000]);
+    let input = TemporalArray::new_timestamp(counts.into_array(), TimeUnit::Milliseconds, None);
+    for rounding in [
+        TemporalRounding::TowardZero,
+        TemporalRounding::Floor,
+        TemporalRounding::NearestTiesAwayFromZero,
+    ] {
+        let seconds = change_time_unit(root(), TimeUnit::Seconds, rounding);
+        let filter = eq(seconds, timestamp(0, TimeUnit::Seconds));
+        assert_only_middle_zone(input.clone(), filter)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn cast_stats_ext_storage() -> VortexResult<()> {
+    let input = TemporalArray::new_date(
+        PrimitiveArray::from_iter(-2i32..4).into_array(),
+        TimeUnit::Days,
+    );
+    assert_only_middle_zone(input, eq(ext_storage(root()), lit(0i32)))
+}
+
+#[test]
+fn cast_stats_decimal() -> VortexResult<()> {
+    let input = PrimitiveArray::from_iter(-2i32..4).into_array();
+    let decimal =
+        |precision| DType::Decimal(DecimalDType::new(precision, 2), Nullability::NonNullable);
+    let session = VortexSession::empty();
+    let narrow = cast(root(), decimal(11)).bind(input.dtype())?;
+    let max = vortex_aggregates::stat_aggregate_fn(Stat::Max).vortex_expect("max");
+    assert!(stat_expr(&narrow, &max, &session).is_none());
+    let filter = eq(
+        cast(root(), decimal(12)),
+        lit(Scalar::from(1i32).cast(&decimal(12))?),
+    );
+    assert_only_middle_zone(input, filter)
+}
+
+#[test]
+fn cast_stats_all_null_zones() -> VortexResult<()> {
+    let days = PrimitiveArray::from_option_iter([None, None, Some(0i32), None, None, None]);
+    let input = TemporalArray::new_date(days.into_array(), TimeUnit::Days);
+    let millis = at_hour(0, TimeUnit::Milliseconds);
+    let seconds = change_time_unit(millis, TimeUnit::Seconds, TemporalRounding::Floor);
+    let storage = ext_storage(seconds);
+
+    let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
+    let bound = storage.bind(input.dtype())?;
+    let date = root().bind(input.dtype())?;
+    for agg in [AllNull.bind(EmptyOptions), AllNonNull.bind(EmptyOptions)] {
+        assert_eq!(
+            stat_expr(&bound, &agg, &session),
+            stat_expr(&date, &agg, &session)
+        );
+    }
+    assert_only_middle_zone(input, is_not_null(storage))
+}
+
+#[test]
+fn cast_stats_refuse_fallible_or_variable_conversions() -> VortexResult<()> {
+    let session = VortexSession::empty();
+    vortex_temporal::initialize(&session);
+    let time = DType::Extension(Time::new(TimeUnit::Seconds, Nullability::Nullable).erased());
+    let date = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(1i32));
+    let ts =
+        DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased());
+    let variable = date_at_time(lit(date.clone()), root(), TimeUnit::Seconds).bind(&time)?;
+    let null =
+        date_at_time(root(), lit(Scalar::null(time)), TimeUnit::Seconds).bind(date.dtype())?;
+    let finer =
+        change_time_unit(root(), TimeUnit::Nanoseconds, TemporalRounding::Floor).bind(&ts)?;
+    let exact = change_time_unit(root(), TimeUnit::Seconds, TemporalRounding::Exact).bind(&ts)?;
+    let millis =
+        DType::Extension(Date::new(TimeUnit::Milliseconds, Nullability::Nullable).erased());
+    let date64 = at_hour(0, TimeUnit::Seconds).bind(&millis)?;
+    static ID: CachedId = CachedId::new("test.non_temporal");
+    let other = DType::Extension(ForeignExtDType::from_parts(*ID, vec![], column_dtype())?);
+    let storage = ext_storage(root()).bind(&other)?;
+    for expr in [variable, null, finer, exact, date64, storage] {
+        for stat in [Stat::Max, Stat::Min, Stat::NullCount] {
+            let agg = vortex_aggregates::stat_aggregate_fn(stat).vortex_expect("aggregate");
+            assert!(
+                stat_expr(&expr, &agg, &session).is_none(),
+                "{stat:?} of {expr}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Writes the rows `0..WRITTEN_ROWS` to `segments` with one zone map for each of `zone_maps`,

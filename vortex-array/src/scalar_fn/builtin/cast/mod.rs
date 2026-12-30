@@ -72,6 +72,13 @@ pub fn cast_is_infallible_for_values(from: &DType, to: &DType) -> bool {
         }
         // Bool maps false -> 0 and true -> 1 for every primitive target.
         (DType::Bool(_), DType::Primitive(..)) => true,
+        // The signed minimum has one more unit of magnitude. Negative scales require
+        // exact division, which fails even for 1.
+        (DType::Primitive(from, _), DType::Decimal(to, _)) if from.is_int() => {
+            let magnitude = from.max_value_as_u64() + u64::from(from.is_signed_int());
+            let digits = magnitude.ilog10() + 1;
+            u32::try_from(to.scale()).is_ok_and(|scale| u32::from(to.precision()) >= digits + scale)
+        }
         // Increasing scale without reducing integer digits keeps every decimal value in range.
         (DType::Decimal(from, _), DType::Decimal(to, _)) => {
             to.scale() >= from.scale()
@@ -363,13 +370,43 @@ mod tests {
     use vortex_error::VortexResult;
     use vortex_session::registry::CachedId;
 
+    use super::cast_is_infallible_for_values;
     use super::check_extension_cast;
     use crate::dtype::DType;
+    use crate::dtype::DecimalDType;
     use crate::dtype::Nullability;
     use crate::dtype::PType;
     use crate::dtype::extension::ForeignExtDType;
 
     static TEST_EXT_ID: CachedId = CachedId::new("test.ext");
+
+    #[test]
+    fn cast_stats_integer_digits() {
+        let decimal = |precision, scale| {
+            DType::Decimal(DecimalDType::new(precision, scale), Nullability::Nullable)
+        };
+        for (ptype, digits) in [
+            (PType::I8, 3),
+            (PType::U8, 3),
+            (PType::I16, 5),
+            (PType::U16, 5),
+            (PType::I32, 10),
+            (PType::U32, 10),
+            (PType::I64, 19),
+            (PType::U64, 20),
+        ] {
+            let from = DType::Primitive(ptype, Nullability::Nullable);
+            assert!(cast_is_infallible_for_values(
+                &from,
+                &decimal(digits + 2, 2)
+            ));
+            assert!(!cast_is_infallible_for_values(
+                &from,
+                &decimal(digits + 1, 2)
+            ));
+            assert!(!cast_is_infallible_for_values(&from, &decimal(digits, -1)));
+        }
+    }
 
     #[test]
     fn test_extension_to_primitive_cast_suggests_ext_storage() -> VortexResult<()> {
