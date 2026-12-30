@@ -20,19 +20,16 @@ use vortex_expr::stats::derive::stat_expr;
 use vortex_functions::ext_storage::ExtStorage;
 use vortex_session::VortexSession;
 
-use crate::change_time_unit::ChangeTimeUnit;
 use crate::date_at_time::DateAtTime;
 use crate::date_at_time::combine_counts;
 use crate::datetime::AnyTemporal;
 use crate::datetime::TemporalMetadata;
-use crate::datetime::TemporalRounding;
 use crate::datetime::Time;
 use crate::datetime::TimeUnit;
 
 #[derive(Debug)]
 pub(crate) enum TemporalStatDerivation {
     DateAtTime,
-    ChangeTimeUnit,
     ExtStorage,
 }
 
@@ -40,7 +37,6 @@ impl StatDerivation for TemporalStatDerivation {
     fn scalar_fn_id(&self) -> ScalarFnId {
         match self {
             Self::DateAtTime => DateAtTime.id(),
-            Self::ChangeTimeUnit => ChangeTimeUnit.id(),
             Self::ExtStorage => ExtStorage.id(),
         }
     }
@@ -76,13 +72,6 @@ impl StatDerivation for TemporalStatDerivation {
                     None
                 }
             }
-            Self::ChangeTimeUnit => {
-                let opts = expr.as_::<ChangeTimeUnit>();
-                if opts.unit < source.time_unit() || opts.rounding == TemporalRounding::Exact {
-                    return None;
-                }
-                unit_limits(source, opts.unit, opts.rounding)
-            }
             Self::ExtStorage => None,
         };
 
@@ -102,39 +91,6 @@ impl StatDerivation for TemporalStatDerivation {
         let mut children = expr.children().to_vec();
         children[0] = stat;
         expr.clone().with_children(children).ok()
-    }
-}
-
-fn unit_limits(
-    source: TemporalMetadata<'_>,
-    unit: TimeUnit,
-    rounding: TemporalRounding,
-) -> Option<(i64, i64)> {
-    let factor = unit.nanos_per_unit() / source.time_unit().nanos_per_unit();
-    match source {
-        // Rounding up to midnight would put a time outside its day.
-        TemporalMetadata::Time(source) => {
-            let margin = if rounding == TemporalRounding::NearestTiesAwayFromZero {
-                factor / 2
-            } else {
-                0
-            };
-            Some((0, source.units_per_day() - 1 - margin))
-        }
-        // Millisecond dates use i64 but days use i32. Include partial days that round into range.
-        TemporalMetadata::Date(TimeUnit::Milliseconds) if unit == TimeUnit::Days => {
-            let (before, after) = match rounding {
-                TemporalRounding::Floor => (0, factor - 1),
-                TemporalRounding::TowardZero => (factor - 1, factor - 1),
-                TemporalRounding::NearestTiesAwayFromZero => (factor / 2 - 1, factor / 2 - 1),
-                TemporalRounding::Exact => return None,
-            };
-            Some((
-                i64::from(i32::MIN) * factor - before,
-                i64::from(i32::MAX) * factor + after,
-            ))
-        }
-        _ => None,
     }
 }
 

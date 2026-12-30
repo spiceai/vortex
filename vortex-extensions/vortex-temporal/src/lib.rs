@@ -62,7 +62,6 @@ pub fn initialize(session: &VortexSession) {
     let stats = session.stats();
     stats.register_stat_derivation(convert_time_zone::ConvertTimeZoneStatDerivation);
     stats.register_stat_derivation(TemporalStatDerivation::DateAtTime);
-    stats.register_stat_derivation(TemporalStatDerivation::ChangeTimeUnit);
     stats.register_stat_derivation(TemporalStatDerivation::ExtStorage);
 }
 

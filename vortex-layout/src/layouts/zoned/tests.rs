@@ -49,12 +49,10 @@ use vortex_session::registry::CachedId;
 use vortex_session::registry::ReadContext;
 use vortex_temporal::arrays::TemporalArray;
 use vortex_temporal::datetime::Date;
-use vortex_temporal::datetime::TemporalRounding;
 use vortex_temporal::datetime::Time;
 use vortex_temporal::datetime::TimeUnit;
 use vortex_temporal::datetime::Timestamp;
 use vortex_temporal::datetime::TimestampOptions;
-use vortex_temporal::expr::change_time_unit;
 use vortex_temporal::expr::date_at_time;
 
 use crate::LayoutBuildContext;
@@ -538,57 +536,6 @@ fn cast_stats_first_microsecond_day() -> VortexResult<()> {
 }
 
 #[test]
-fn cast_stats_rounding_to_midnight() -> VortexResult<()> {
-    let counts = PrimitiveArray::from_iter([0i32, 1, 2, 86_399_500, 3, 4]);
-    let input = TemporalArray::new_time(counts.into_array(), TimeUnit::Milliseconds);
-    let seconds = change_time_unit(
-        root(),
-        TimeUnit::Seconds,
-        TemporalRounding::NearestTiesAwayFromZero,
-    );
-    let filter = gt(
-        seconds,
-        lit(Scalar::extension::<Time>(
-            TimeUnit::Seconds,
-            Scalar::from(1i32),
-        )),
-    );
-    assert_only_middle_zone(input, filter)
-}
-
-#[test]
-fn cast_stats_date_outside_day_storage() -> VortexResult<()> {
-    let day = TimeUnit::Milliseconds.units_per_day();
-    let counts = PrimitiveArray::from_iter([0i64, day, 0, (i64::from(i32::MAX) + 1) * day, 0, day]);
-    let input = TemporalArray::new_date(counts.into_array(), TimeUnit::Milliseconds);
-    let days = change_time_unit(root(), TimeUnit::Days, TemporalRounding::Floor);
-    let filter = gt(
-        days,
-        lit(Scalar::extension::<Date>(
-            TimeUnit::Days,
-            Scalar::from(1i32),
-        )),
-    );
-    assert_only_middle_zone(input, filter)
-}
-
-#[test]
-fn cast_stats_change_time_unit() -> VortexResult<()> {
-    let counts = PrimitiveArray::from_iter([-2000i64, -1500, -1, 25, 1500, 2000]);
-    let input = TemporalArray::new_timestamp(counts.into_array(), TimeUnit::Milliseconds, None);
-    for rounding in [
-        TemporalRounding::TowardZero,
-        TemporalRounding::Floor,
-        TemporalRounding::NearestTiesAwayFromZero,
-    ] {
-        let seconds = change_time_unit(root(), TimeUnit::Seconds, rounding);
-        let filter = eq(seconds, timestamp(0, TimeUnit::Seconds));
-        assert_only_middle_zone(input.clone(), filter)?;
-    }
-    Ok(())
-}
-
-#[test]
 fn cast_stats_ext_storage() -> VortexResult<()> {
     let input = TemporalArray::new_date(
         PrimitiveArray::from_iter(-2i32..4).into_array(),
@@ -617,9 +564,7 @@ fn cast_stats_decimal() -> VortexResult<()> {
 fn cast_stats_all_null_zones() -> VortexResult<()> {
     let days = PrimitiveArray::from_option_iter([None, None, Some(0i32), None, None, None]);
     let input = TemporalArray::new_date(days.into_array(), TimeUnit::Days);
-    let millis = at_hour(0, TimeUnit::Milliseconds);
-    let seconds = change_time_unit(millis, TimeUnit::Seconds, TemporalRounding::Floor);
-    let storage = ext_storage(seconds);
+    let storage = ext_storage(at_hour(0, TimeUnit::Milliseconds));
 
     let session = VortexSession::empty();
     vortex_temporal::initialize(&session);
@@ -640,21 +585,16 @@ fn cast_stats_refuse_fallible_or_variable_conversions() -> VortexResult<()> {
     vortex_temporal::initialize(&session);
     let time = DType::Extension(Time::new(TimeUnit::Seconds, Nullability::Nullable).erased());
     let date = Scalar::extension::<Date>(TimeUnit::Days, Scalar::from(1i32));
-    let ts =
-        DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased());
     let variable = date_at_time(lit(date.clone()), root(), TimeUnit::Seconds).bind(&time)?;
     let null =
         date_at_time(root(), lit(Scalar::null(time)), TimeUnit::Seconds).bind(date.dtype())?;
-    let finer =
-        change_time_unit(root(), TimeUnit::Nanoseconds, TemporalRounding::Floor).bind(&ts)?;
-    let exact = change_time_unit(root(), TimeUnit::Seconds, TemporalRounding::Exact).bind(&ts)?;
     let millis =
         DType::Extension(Date::new(TimeUnit::Milliseconds, Nullability::Nullable).erased());
     let date64 = at_hour(0, TimeUnit::Seconds).bind(&millis)?;
     static ID: CachedId = CachedId::new("test.non_temporal");
     let other = DType::Extension(ForeignExtDType::from_parts(*ID, vec![], column_dtype())?);
     let storage = ext_storage(root()).bind(&other)?;
-    for expr in [variable, null, finer, exact, date64, storage] {
+    for expr in [variable, null, date64, storage] {
         for stat in [Stat::Max, Stat::Min, Stat::NullCount] {
             let agg = vortex_aggregates::stat_aggregate_fn(stat).vortex_expect("aggregate");
             assert!(
