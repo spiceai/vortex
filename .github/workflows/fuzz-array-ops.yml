@@ -1,0 +1,22 @@
+name: Fuzz array_ops
+
+on:
+  workflow_run:
+    workflows: ["Fuzz Build"]
+    types: [completed]
+  workflow_dispatch: { }
+
+jobs:
+  fuzz:
+    name: "Array Operations Fuzz"
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      fuzz_target: array_ops
+      max_time: 8880
+    secrets: inherit

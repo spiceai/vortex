@@ -6,6 +6,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use num_traits::AsPrimitive;
+use num_traits::ToPrimitive;
 use vortex_buffer::BitBufferMut;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -17,27 +18,28 @@ use vortex_mask::Mask;
 use crate::ArrayRef;
 use crate::ArraySlots;
 use crate::ExecutionCtx;
-use crate::aggregate_fn::NumericalAggregateOpts;
-use crate::aggregate_fn::fns::min_max::min_max;
 use crate::array::Array;
 use crate::array::ArrayParts;
 use crate::array::TypedArrayRef;
 use crate::array::child_to_validity;
 use crate::array::validity_to_child;
 use crate::array_slots;
+use crate::arrays::Constant;
 use crate::arrays::ListView;
 use crate::arrays::Primitive;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::bool;
 use crate::arrays::primitive::PrimitiveArrayExt;
+use crate::arrays::primitive::integer_bounds;
 use crate::builtins::ArrayBuiltins;
 use crate::dtype::DType;
 use crate::dtype::IntegerPType;
-use crate::dtype::PType;
-use crate::expr::stats::Stat;
 use crate::match_each_integer_ptype;
+use crate::match_each_signed_integer_ptype;
 use crate::match_each_unsigned_integer_ptype;
-use crate::scalar_fn::fns::operators::Operator;
+use crate::optimizer::ArrayOptimizer;
+use crate::scalar::NumericOperator;
+use crate::stats::Stat;
 use crate::validity::Validity;
 
 #[array_slots(ListView)]
@@ -60,7 +62,7 @@ pub struct ListViewSlots {
     pub sizes: ArrayRef,
     /// The validity bitmap indicating which list elements are non-null.
     #[slot(3)]
-    pub validity: Option<ArrayRef>,
+    pub validity_child: Option<ArrayRef>,
 }
 
 /// The canonical encoding for variable-length list arrays.
@@ -176,7 +178,7 @@ impl ListViewData {
             elements: elements.clone(),
             offsets: offsets.clone(),
             sizes: sizes.clone(),
-            validity: validity_to_child(validity, len),
+            validity_child: validity_to_child(validity, len),
         }
         .into_slots()
     }
@@ -266,8 +268,11 @@ impl ListViewData {
         if offsets.is_host() && sizes.is_host() {
             let offsets_primitive = offsets.clone().execute::<PrimitiveArray>(ctx)?;
             let sizes_primitive = sizes.clone().execute::<PrimitiveArray>(ctx)?;
-            // Offsets and sizes are non-negative; reinterpret to unsigned to dispatch over 4 widths
-            // each (4x4 instead of 8x8). This is a read-only validation, so result types are moot.
+
+            // Reject negative signed values before reinterpreting to unsigned (4x4 dispatch).
+            ensure_non_negative_integers(&offsets_primitive)?;
+            ensure_non_negative_integers(&sizes_primitive)?;
+
             let offsets_primitive =
                 offsets_primitive.reinterpret_cast(offsets_primitive.ptype().to_unsigned());
             let sizes_primitive =
@@ -352,7 +357,7 @@ fn fill_referenced_mask<O: IntegerPType, S: IntegerPType>(
     }
 }
 
-pub trait ListViewArrayExt: ListViewArraySlotsExt {
+pub trait ListViewArrayExt: TypedArrayRef<ListView> {
     fn nullability(&self) -> crate::dtype::Nullability {
         match self.dtype() {
             DType::List(_, nullability) => *nullability,
@@ -361,10 +366,7 @@ pub trait ListViewArrayExt: ListViewArraySlotsExt {
     }
 
     fn listview_validity(&self) -> Validity {
-        child_to_validity(
-            self.slots()[ListViewSlots::VALIDITY].as_ref(),
-            self.nullability(),
-        )
+        child_to_validity(self.validity_child(), self.nullability())
     }
 
     fn offset_at(&self, index: usize, ctx: &mut ExecutionCtx) -> usize {
@@ -409,7 +411,9 @@ pub trait ListViewArrayExt: ListViewArraySlotsExt {
     fn list_elements_at(&self, index: usize, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         let offset = self.offset_at(index, ctx);
         let size = self.size_at(index, ctx);
-        self.elements().slice(offset..offset + size)
+        self.elements()
+            .slice(offset..offset + size)?
+            .optimize_ctx(ctx)
     }
 
     /// Returns a [`Mask`] of length `elements.len()` where each bit is set iff that
@@ -487,14 +491,24 @@ pub trait ListViewArrayExt: ListViewArraySlotsExt {
             return Ok(0.0);
         }
 
-        // compute_stat short-circuits on a cached exact Sum and otherwise computes
-        let sizes_sum = sizes
+        let sizes_sum = match sizes
             .statistics()
             .compute_stat(Stat::Sum, ctx)?
-            .vortex_expect("sizes array has integer ptype elements")
-            .as_primitive()
-            .as_::<u64>()
-            .vortex_expect("integer ptypes can be upcast to u64");
+            .and_then(|sum| sum.as_primitive().as_::<u64>())
+        {
+            Some(sum) => sum,
+            // The session registers no `Sum` aggregate, so sum the sizes directly.
+            None => {
+                let sizes = sizes.clone().execute::<PrimitiveArray>(ctx)?;
+                match_each_integer_ptype!(sizes.ptype(), |P| {
+                    sizes
+                        .as_slice::<P>()
+                        .iter()
+                        .map(|size| size.to_u64().vortex_expect("sizes are non-negative"))
+                        .sum::<u64>()
+                })
+            }
+        };
 
         // if the same elements are referenced more than once the estimate may be
         // greater than 1.0, so clamp
@@ -530,30 +544,54 @@ pub trait ListViewArrayExt: ListViewArraySlotsExt {
             return Ok((start, end));
         }
 
-        let start = self
-            .offsets()
-            .statistics()
-            .compute_min::<usize>(ctx)
-            .vortex_expect("offsets must report a usize min statistic");
+        let offsets_bounds =
+            integer_bounds(self.offsets(), ctx)?.vortex_expect("non-empty offsets have bounds");
+        let start = usize::try_from(offsets_bounds.min).vortex_expect("offsets are non-negative");
+        let max_offset =
+            usize::try_from(offsets_bounds.max).vortex_expect("offsets are non-negative");
 
-        // Cast offsets and sizes to the widest integer type so that `offset + size` cannot overflow
-        // the narrower input width.
-        let wide_dtype = DType::from(if self.offsets().dtype().as_ptype().is_unsigned_int() {
-            PType::U64
+        let elements_len = self.elements().len();
+        if max_offset == elements_len {
+            return Ok((start, elements_len));
+        }
+        if start == max_offset {
+            let max_size = usize::try_from(
+                integer_bounds(self.sizes(), ctx)?
+                    .vortex_expect("non-empty sizes have a maximum")
+                    .max,
+            )
+            .vortex_expect("sizes are non-negative");
+            return Ok((start, start + max_size));
+        }
+        if let Some(constant) = self.sizes().as_opt::<Constant>() {
+            let size = constant
+                .scalar()
+                .as_primitive()
+                .as_::<usize>()
+                .vortex_expect("sizes are non-negative");
+            return Ok((start, max_offset + size));
+        }
+
+        // Only widen `offsets` / `sizes` when `elements_len` cannot fit in their existing integer
+        // type; every valid `offset + size` is bounded by `elements_len`.
+        let offsets_ptype = self.offsets().dtype().as_ptype();
+        let sizes_ptype = self.sizes().dtype().as_ptype();
+        let elements_len_u64 = elements_len as u64;
+        let add_ptype = if elements_len_u64 <= offsets_ptype.max_value_as_u64() {
+            offsets_ptype
+        } else if elements_len_u64 <= sizes_ptype.max_value_as_u64() {
+            sizes_ptype
         } else {
-            PType::I64
-        });
-        let offsets = self.offsets().cast(wide_dtype.clone())?;
-        let sizes = self.sizes().cast(wide_dtype)?;
-        let end = min_max(
-            &offsets.binary(sizes, Operator::Add)?,
-            ctx,
-            NumericalAggregateOpts::default(),
-        )?
-        .vortex_expect("non-empty array must report a min/max")
-        .max
-        .as_primitive()
-        .as_::<usize>()
+            offsets_ptype.widen_for_non_negative(elements_len_u64)
+        };
+        let add_dtype = DType::from(add_ptype);
+        let offsets = self.offsets().cast(add_dtype.clone())?;
+        let sizes = self.sizes().cast(add_dtype)?;
+        let end = usize::try_from(
+            integer_bounds(&offsets.numeric(sizes, NumericOperator::Add)?, ctx)?
+                .vortex_expect("non-empty array has a maximum")
+                .max,
+        )
         .vortex_expect("max `offset + size` must fit in a usize");
 
         Ok((start, end))
@@ -645,15 +683,9 @@ impl Array<ListView> {
     }
 
     pub fn into_data_parts(self) -> ListViewDataParts {
-        let elements = self.slots()[ListViewSlots::ELEMENTS]
-            .clone()
-            .vortex_expect("ListViewArray elements slot");
-        let offsets = self.slots()[ListViewSlots::OFFSETS]
-            .clone()
-            .vortex_expect("ListViewArray offsets slot");
-        let sizes = self.slots()[ListViewSlots::SIZES]
-            .clone()
-            .vortex_expect("ListViewArray sizes slot");
+        let elements = self.elements().clone();
+        let offsets = self.offsets().clone();
+        let sizes = self.sizes().clone();
         let validity = self.listview_validity();
         ListViewDataParts {
             elements_dtype: Arc::new(elements.dtype().clone()),
@@ -663,6 +695,21 @@ impl Array<ListView> {
             validity,
         }
     }
+}
+
+fn ensure_non_negative_integers(array: &PrimitiveArray) -> VortexResult<()> {
+    if !array.ptype().is_signed_int() {
+        return Ok(());
+    }
+
+    match_each_signed_integer_ptype!(array.ptype(), |P| {
+        vortex_ensure!(
+            array.as_slice::<P>().iter().all(|&v| v >= 0),
+            "cannot have negative values"
+        );
+    });
+
+    Ok(())
 }
 
 /// Helper function to validate `offsets` and `sizes` with specific types.
@@ -677,13 +724,9 @@ where
 {
     debug_assert_eq!(offsets_slice.len(), sizes_slice.len());
 
-    #[allow(clippy::absurd_extreme_comparisons, unused_comparisons)]
     for i in 0..offsets_slice.len() {
         let offset = offsets_slice[i];
         let size = sizes_slice[i];
-
-        vortex_ensure!(offset >= O::zero(), "cannot have negative offsets");
-        vortex_ensure!(size >= S::zero(), "cannot have negative size");
 
         let offset_u64 = offset
             .to_u64()
@@ -723,112 +766,71 @@ fn validate_zctl(
     offsets_primitive: PrimitiveArray,
     sizes_primitive: PrimitiveArray,
 ) -> VortexResult<()> {
-    // Offsets must be sorted (but not strictly sorted, zero-length lists are allowed), even
-    // if there are null views.
-    let offsets_sorted = match_each_integer_ptype!(offsets_primitive.ptype(), |P| {
-        offsets_primitive.as_slice::<P>().is_sorted()
-    });
-    vortex_ensure!(offsets_sorted, "offsets must be sorted");
-
-    // Validate that offset[i] + size[i] <= offset[i+1] for all items
-    // This ensures views are non-overlapping and properly ordered for zero-copy-to-list
-    fn validate_monotonic_ends<O: IntegerPType, S: IntegerPType>(
+    // Validate that offset[i] + size[i] == offset[i + 1] for all adjacent views.
+    // This ensures views are non-overlapping, ordered, and contiguous without gaps
+    // (including around empty lists), while still allowing leading and trailing unreferenced
+    // elements.
+    fn validate_contiguous_views<O: IntegerPType, S: IntegerPType>(
         offsets_slice: &[O],
         sizes_slice: &[S],
-        len: usize,
+        elements_len: usize,
     ) -> VortexResult<()> {
-        let mut max_end = 0usize;
+        let mut prev_end: Option<usize> = None;
 
-        for i in 0..len {
-            let offset = offsets_slice[i].to_usize().unwrap_or(usize::MAX);
-            let size = sizes_slice[i].to_usize().unwrap_or(usize::MAX);
+        for (i, (&offset, &size)) in offsets_slice.iter().zip(sizes_slice).enumerate() {
+            let offset = offset
+                .to_usize()
+                .ok_or_else(|| vortex_err!("offset[{i}] does not fit in usize"))?;
+            let size = size
+                .to_usize()
+                .ok_or_else(|| vortex_err!("size[{i}] does not fit in usize"))?;
 
-            // Check that this view starts at or after the previous view ended
+            if let Some(expected_offset) = prev_end {
+                vortex_ensure!(
+                    offset >= expected_offset,
+                    "Zero-copy-to-list requires views to be non-overlapping and ordered: \
+                     view[{i}] starts at {offset} but previous views extend to {expected_offset}",
+                );
+                vortex_ensure_eq!(
+                    offset,
+                    expected_offset,
+                    "Zero-copy-to-list requires contiguous views without gaps at view[{i}]",
+                );
+            }
+
+            let end = offset.checked_add(size).ok_or_else(|| {
+                vortex_err!("view[{i}] offset ({offset}) + size ({size}) overflowed")
+            })?;
             vortex_ensure!(
-                offset >= max_end,
-                "Zero-copy-to-list requires views to be non-overlapping and ordered: \
-                 view[{}] starts at {} but previous views extend to {}",
-                i,
-                offset,
-                max_end
+                end <= elements_len,
+                "view[{i}] end ({end}) exceeds elements length {elements_len}",
             );
-
-            // Update max_end for the next iteration
-            let end = offset.saturating_add(size);
-            max_end = max_end.max(end);
+            prev_end = Some(end);
         }
 
         Ok(())
     }
 
+    ensure_non_negative_integers(&offsets_primitive)?;
+    ensure_non_negative_integers(&sizes_primitive)?;
+
     let offsets_dtype = offsets_primitive.dtype();
     let sizes_dtype = sizes_primitive.dtype();
-    let len = offsets_primitive.len();
 
-    // Offsets/sizes are non-negative; reinterpret to unsigned (4x4 instead of 8x8).
+    // Offsets/sizes are verified non-negative; reinterpret to unsigned (4x4 instead of 8x8).
     let offsets_unsigned =
         offsets_primitive.reinterpret_cast(offsets_dtype.as_ptype().to_unsigned());
     let sizes_unsigned = sizes_primitive.reinterpret_cast(sizes_dtype.as_ptype().to_unsigned());
 
-    // Check that offset + size values are monotonic (no overlaps)
     match_each_unsigned_integer_ptype!(offsets_unsigned.ptype(), |O| {
         match_each_unsigned_integer_ptype!(sizes_unsigned.ptype(), |S| {
-            let offsets_slice = offsets_unsigned.as_slice::<O>();
-            let sizes_slice = sizes_unsigned.as_slice::<S>();
-
-            validate_monotonic_ends(offsets_slice, sizes_slice, len)?;
+            validate_contiguous_views(
+                offsets_unsigned.as_slice::<O>(),
+                sizes_unsigned.as_slice::<S>(),
+                elements.len(),
+            )?;
         })
     });
-
-    // TODO(connor)[ListView]: Making this allocation is expensive, but the more efficient
-    // implementation would be even more complicated than this. We could use a bit buffer denoting
-    // if positions in `elements` are used, and then additionally store a separate flag that tells
-    // us if a position is used more than once.
-    let mut element_references = vec![0u8; elements.len()];
-
-    fn count_references<O: IntegerPType, S: IntegerPType>(
-        element_references: &mut [u8],
-        offsets_primitive: PrimitiveArray,
-        sizes_primitive: PrimitiveArray,
-    ) {
-        let offsets_slice = offsets_primitive.as_slice::<O>();
-        let sizes_slice = sizes_primitive.as_slice::<S>();
-
-        // Note that we ignore nulls here, as the "null" view metadata must still maintain the same
-        // invariants as non-null views, even for a `bool` information.
-        for i in 0..offsets_slice.len() {
-            let offset: usize = offsets_slice[i].as_();
-            let size: usize = sizes_slice[i].as_();
-            for j in offset..offset + size {
-                element_references[j] = element_references[j].saturating_add(1);
-            }
-        }
-    }
-
-    match_each_unsigned_integer_ptype!(offsets_unsigned.ptype(), |O| {
-        match_each_unsigned_integer_ptype!(sizes_unsigned.ptype(), |S| {
-            count_references::<O, S>(&mut element_references, offsets_unsigned, sizes_unsigned);
-        })
-    });
-
-    // Allow leading and trailing unreferenced elements, but not gaps in the middle.
-    let leftmost_used = element_references
-        .iter()
-        .position(|&references| references != 0);
-    let rightmost_used = element_references
-        .iter()
-        .rposition(|&references| references != 0);
-
-    if let (Some(first_ref), Some(last_ref)) = (leftmost_used, rightmost_used) {
-        vortex_ensure!(
-            element_references[first_ref..=last_ref]
-                .iter()
-                .all(|&references| references != 0),
-            "found gap in elements array between first and last referenced elements"
-        );
-    }
-
-    vortex_ensure!(element_references.iter().all(|&references| references <= 1));
 
     Ok(())
 }

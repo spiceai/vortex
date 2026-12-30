@@ -3,12 +3,15 @@
 
 #![expect(clippy::unwrap_used)]
 use std::env;
+use std::fmt::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::exit;
 
+use vortex_edition::EDITION_DECLARATIONS;
+use vortex_edition::declarations::DEFAULT_CORE_EDITION;
+
 fn main() {
-    println!("cargo:rustc-check-cfg=cfg(vortex_asan)");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=cbindgen.toml");
     println!("cargo:rerun-if-changed=Cargo.toml");
@@ -20,13 +23,6 @@ fn main() {
     // Skip cbindgen under sanitizers: its nested expansion build drops the sanitizer flag and
     // mismatches the sanitizer-built deps.
     let rustflags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
-
-    if rustflags.contains("address") {
-        println!("cargo:info=building with asan");
-        println!("cargo:rustc-cfg=vortex_asan");
-        println!("cargo:info=Skipping header generation due to sanitizers");
-        return;
-    }
 
     if rustflags.contains("sanitizer") {
         println!("cargo:info=Skipping header generation due to sanitizers");
@@ -55,8 +51,24 @@ fn main() {
     // Create output directory
     std::fs::create_dir_all(output_file.parent().unwrap()).unwrap();
 
-    // Load config
-    let config = cbindgen::Config::from_file("cbindgen.toml").unwrap();
+    let mut config = cbindgen::Config::from_file("cbindgen.toml").unwrap();
+    let header = config.header.get_or_insert_default();
+    header.push_str("\n// Edition names accepted by vx_session_enable_edition.\n");
+    for declaration in EDITION_DECLARATIONS {
+        let id = declaration.edition.id;
+        let family = id.family.to_ascii_uppercase();
+        let name = match id.date {
+            Some(date) => format!(
+                "VX_EDITION_{family}_{:04}_{:02}_{}",
+                date.year, date.month, date.version
+            ),
+            None => format!("VX_EDITION_{family}"),
+        };
+        writeln!(header, "#define {name} \"{id}\"").unwrap();
+        if id == DEFAULT_CORE_EDITION {
+            writeln!(header, "#define VX_EDITION_DEFAULT_CORE {name}").unwrap();
+        }
+    }
 
     // Generate and write header
     let result = cbindgen::Builder::new()

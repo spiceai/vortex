@@ -10,6 +10,7 @@
 mod binary;
 mod bool;
 mod decimal;
+mod ext_into_py;
 mod extension;
 pub mod factory;
 mod into_py;
@@ -103,14 +104,15 @@ impl PyScalar {
     /// Initialize a [`PyScalar`] from a Vortex [`Scalar`], ensuring the correct subclass is
     /// returned.
     pub fn init(py: Python, scalar: Scalar) -> PyResult<Bound<PyScalar>> {
-        // TODO(ngates): Bound::as_super would be great, but it's in newer PyO3.
         match scalar.dtype() {
             DType::Null => Self::with_subclass(py, scalar, PyNullScalar),
             DType::Bool(_) => Self::with_subclass(py, scalar, PyBoolScalar),
             DType::Primitive(..) => Self::with_subclass(py, scalar, PyPrimitiveScalar),
             DType::Decimal(..) => Self::with_subclass(py, scalar, PyDecimalScalar),
             DType::Utf8(..) => Self::with_subclass(py, scalar, PyUtf8Scalar),
-            DType::Binary(..) => Self::with_subclass(py, scalar, PyBinaryScalar),
+            DType::Binary(..) | DType::FixedSizeBinary(..) => {
+                Self::with_subclass(py, scalar, PyBinaryScalar)
+            }
             DType::List(..) | DType::FixedSizeList(..) => {
                 // We represent both lists and fixed-size lists with `PyListScalar` since the notion
                 // of "fixed-size" only applies to full arrays, not scalars.
@@ -141,8 +143,7 @@ impl PyScalar {
             py,
             PyClassInitializer::from(PyScalar(scalar)).add_subclass(subclass),
         )?
-        .into_any()
-        .cast_into::<PyScalar>()?)
+        .into_super())
     }
 
     /// Return the inner [`Scalar`] value.
@@ -162,6 +163,11 @@ impl PyScalar {
     }
 
     /// Return the scalar value as a Python object.
+    ///
+    /// Dates, times, timestamps and durations become :mod:`datetime` objects, the same values that
+    /// :meth:`pyarrow.Scalar.as_py` returns. Nanosecond timestamps and durations become
+    /// :class:`pandas.Timestamp` and :class:`pandas.Timedelta` when pandas is installed. UUIDs
+    /// become :class:`uuid.UUID`. Other extension scalars return their storage value.
     pub fn as_py(&self, py: Python) -> PyResult<Py<PyAny>> {
         PyVortex(&self.0).into_pyobject(py).map(|v| v.into())
     }

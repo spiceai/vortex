@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-//! A CUDA-optimized flat layout that inlines small constant array buffers into layout metadata.
+//! A CUDA-optimized flat layout that inlines constants, sparse fills, and small FSST tables.
+
+mod plugin;
 
 use std::any::Any;
 use std::ops::BitAnd;
@@ -14,19 +16,20 @@ use async_trait::async_trait;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
+pub use plugin::CudaFlatLayoutMetadata;
+pub use plugin::InlinedBuffer;
 use vortex::array::ArrayRef;
 use vortex::array::ArrayVTable;
 use vortex::array::MaskFuture;
-use vortex::array::ProstMetadata;
 use vortex::array::VortexSessionExecute;
 use vortex::array::arrays::Constant;
 use vortex::array::builtins::ArrayBuiltins;
-use vortex::array::expr::BoundExpression;
-use vortex::array::expr::stats::Precision;
-use vortex::array::expr::stats::Stat;
-use vortex::array::expr::stats::StatsProvider;
+use vortex::array::optimizer::ArrayOptimizer;
 use vortex::array::serde::SerializeOptions;
 use vortex::array::serde::SerializedArray;
+use vortex::array::stats::Precision;
+use vortex::array::stats::Stat;
+use vortex::array::stats::StatsProvider;
 use vortex::array::stats::StatsSetRef;
 use vortex::buffer::BufferString;
 use vortex::buffer::ByteBuffer;
@@ -39,14 +42,19 @@ use vortex::editions::EditionFamily;
 use vortex::editions::EditionId;
 use vortex::editions::EditionMember;
 use vortex::editions::EditionSessionExt;
+use vortex::encodings::fsst::FSST;
+use vortex::encodings::sparse::Sparse;
 use vortex::error::VortexExpect;
 use vortex::error::VortexResult;
 use vortex::error::vortex_bail;
 use vortex::error::vortex_panic;
+use vortex::expr::ArrayExprExt;
+use vortex::expr::BoundExpression;
 use vortex::file::WriteStrategyBuilder;
+use vortex::flatbuffers::FlatBuffer;
+use vortex::flatbuffers::array as fba;
 use vortex::layout::Layout;
 use vortex::layout::LayoutChildType;
-use vortex::layout::LayoutDeserializeArgs;
 use vortex::layout::LayoutId;
 use vortex::layout::LayoutParts;
 use vortex::layout::LayoutPluginRef;
@@ -78,23 +86,7 @@ use vortex::session::registry::CachedId;
 use vortex::session::registry::ReadContext;
 use vortex::utils::aliases::hash_map::HashMap;
 
-/// A buffer inlined into layout metadata for host-side access.
-#[derive(Clone, prost::Message)]
-pub struct InlinedBuffer {
-    #[prost(uint32, tag = "1")]
-    pub(crate) buffer_index: u32,
-    #[prost(bytes, tag = "2")]
-    pub(crate) data: Vec<u8>,
-}
-
-/// Protobuf metadata for [`CudaFlatLayout`].
-#[derive(prost::Message)]
-pub struct CudaFlatLayoutMetadata {
-    #[prost(bytes, tag = "1")]
-    pub(crate) array_encoding_tree: Vec<u8>,
-    #[prost(message, repeated, tag = "2")]
-    pub(crate) host_buffers: Vec<InlinedBuffer>,
-}
+use crate::canonical::buffers_into_host;
 
 /// CUDA flat layout vtable.
 #[derive(Clone, Debug)]
@@ -111,6 +103,12 @@ pub struct CudaFlatData {
     array_tree: ByteBuffer,
     /// Small buffers kept on host, keyed by global buffer index.
     host_buffers: Arc<HashMap<u32, ByteBuffer>>,
+}
+
+impl std::fmt::Display for CudaFlatData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "host_buffers: {}", self.host_buffers.len())
+    }
 }
 
 /// A CUDA-optimized terminal layout.
@@ -140,49 +138,10 @@ impl CudaFlatData {
 
 impl VTable for CudaFlat {
     type LayoutData = CudaFlatData;
-    type Metadata = ProstMetadata<CudaFlatLayoutMetadata>;
 
     fn id(&self) -> LayoutId {
         static ID: CachedId = CachedId::new("vortex.cuda_flat");
         *ID
-    }
-
-    fn metadata(layout: &Layout<Self>) -> Self::Metadata {
-        ProstMetadata(CudaFlatLayoutMetadata {
-            array_encoding_tree: layout.array_tree.to_vec(),
-            host_buffers: layout
-                .host_buffers
-                .iter()
-                .map(|(&idx, buf)| InlinedBuffer {
-                    buffer_index: idx,
-                    data: buf.to_vec(),
-                })
-                .collect(),
-        })
-    }
-
-    fn deserialize(
-        &self,
-        args: &LayoutDeserializeArgs<'_>,
-        metadata: &CudaFlatLayoutMetadata,
-    ) -> VortexResult<Self::LayoutData> {
-        if args.segment_ids.len() != 1 {
-            vortex_bail!("CudaFlatLayout must have exactly one segment ID");
-        }
-        if args.children.nchildren() != 0 {
-            vortex_bail!("CudaFlatLayout must not have children");
-        }
-        let host_buffers = metadata
-            .host_buffers
-            .iter()
-            .map(|hb| (hb.buffer_index, ByteBuffer::from(hb.data.clone())))
-            .collect();
-        Ok(CudaFlatData {
-            segment_id: args.segment_ids[0],
-            ctx: args.array_read_ctx.clone(),
-            array_tree: ByteBuffer::from(metadata.array_encoding_tree.clone()),
-            host_buffers: Arc::new(host_buffers),
-        })
     }
 
     fn child_dtype(_layout: &Layout<Self>, idx: usize) -> VortexResult<DType> {
@@ -213,12 +172,14 @@ impl VTable for CudaFlat {
 // Threshold to order filter and apply expression, copied from FlatLayout.
 const EXPR_EVAL_THRESHOLD: f64 = 0.2;
 
+/// A CUDA flat reader whose clones share one segment request and decoded array.
+#[derive(Clone)]
 pub struct CudaFlatReader {
     layout: CudaFlatLayout,
     name: Arc<str>,
     segment_source: Arc<dyn SegmentSource>,
     session: VortexSession,
-    array: OnceLock<SharedArrayFuture>,
+    array: Arc<OnceLock<SharedArrayFuture>>,
 }
 
 impl CudaFlatReader {
@@ -297,31 +258,43 @@ impl LayoutReader for CudaFlatReader {
             .vortex_expect("Row range begin must fit within CudaFlatLayout size")
             ..usize::try_from(row_range.end)
                 .vortex_expect("Row range end must fit within CudaFlatLayout size");
+        // Register known reads early for coalescing. Even an unpolled request can be
+        // coalesced, so leave the shared cache untouched while the mask is pending.
+        let array = match mask.peek() {
+            Some(ready) if ready.all_false() => return Ok(mask),
+            Some(_) => self.array_future().left_future(),
+            None => {
+                let reader = self.clone();
+                async move { reader.array_future().await }.right_future()
+            }
+        };
         let name = Arc::clone(&self.name);
-        let array = self.array_future();
         let expr = expr.clone();
         let session = self.session.clone();
 
         Ok(MaskFuture::new(mask.len(), async move {
-            let mut array = array.clone().await?;
             let mask = mask.await?;
-
-            if row_range.start > 0 || row_range.end < array.len() {
-                array = array.slice(row_range.clone())?;
+            if mask.all_false() {
+                return Ok(mask);
             }
+            let array = array.await?.slice(row_range)?;
+            let expr = expr.optimize_recursive()?;
+            let predicate = array.apply_bound(&expr)?.optimize_ctx(&session)?;
 
             let mask_density = mask.density();
-            let array_mask = if mask_density < EXPR_EVAL_THRESHOLD {
-                let array = array.apply_bound(&expr)?;
-                let array = array.filter(mask.clone())?;
-                let mut ctx = session.create_execution_ctx();
-                let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
-                mask.intersect_by_rank(&array_mask)
+            let sparse = mask_density < EXPR_EVAL_THRESHOLD;
+            // Push down slices and field selection before copying, but keep the sparse filter
+            // on the host: its Boolean reduction reads the packed bits.
+            let mut predicate = buffers_into_host(predicate).await?;
+            if sparse {
+                predicate = predicate.filter(mask.clone())?;
+            }
+            let mut ctx = session.create_execution_ctx();
+            let result = predicate.fill_null(false)?.execute::<Mask>(&mut ctx)?;
+            let array_mask = if sparse {
+                mask.intersect_by_rank(&result)
             } else {
-                let array = array.apply_bound(&expr)?;
-                let mut ctx = session.create_execution_ctx();
-                let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
-                mask.bitand(&array_mask)
+                mask.bitand(&result)
             };
 
             tracing::debug!(
@@ -376,8 +349,7 @@ impl LayoutReader for CudaFlatReader {
     }
 }
 
-/// A [`LayoutStrategy`] that writes a [`CudaFlatLayout`] with constant array buffers inlined
-/// into layout metadata for host-side access during GPU reads.
+/// A [`LayoutStrategy`] that inlines constants, sparse fills, and small FSST tables for GPU reads.
 #[derive(Clone)]
 pub struct CudaFlatLayoutStrategy {
     /// Whether to include padding for memory-mapped reads.
@@ -437,7 +409,7 @@ impl LayoutStrategy for CudaFlatLayoutStrategy {
         let Some(chunk) = stream.next().await else {
             vortex_bail!("CudaFlatLayoutStrategy needs a single chunk");
         };
-        let (sequence_id, chunk) = chunk?;
+        let (sequence_id, chunk, _) = chunk?.into_parts();
         let row_count = chunk.len() as u64;
 
         match chunk.dtype() {
@@ -480,9 +452,6 @@ impl LayoutStrategy for CudaFlatLayoutStrategy {
             _ => {}
         }
 
-        // Scan for constant array buffers before serialization (while data is still on host).
-        let host_buffers = extract_constant_buffers(&chunk);
-
         let buffers = chunk.serialize(
             ctx.array_ctx(),
             session,
@@ -495,17 +464,14 @@ impl LayoutStrategy for CudaFlatLayoutStrategy {
 
         // Always store the array tree inline (the cuda path requires it for planning).
         let array_tree = buffers[buffers.len() - 2].clone();
+        let read_ctx = ReadContext::new(ctx.array_ctx().to_ids());
+        let host_buffers = extract_host_buffers(&buffers, &read_ctx)?;
 
         let segment_id = segment_sink.write(sequence_id, buffers).await?;
 
         let None = stream.next().await else {
             vortex_bail!("CudaFlatLayoutStrategy received stream with more than a single chunk");
         };
-
-        let host_buffer_map: HashMap<u32, ByteBuffer> = host_buffers
-            .iter()
-            .map(|hb| (hb.buffer_index, ByteBuffer::from(hb.data.clone())))
-            .collect();
 
         Ok(LayoutParts::new(
             CudaFlat,
@@ -515,36 +481,74 @@ impl LayoutStrategy for CudaFlatLayoutStrategy {
             layout_children(Vec::new()),
             CudaFlatData {
                 segment_id,
-                ctx: ReadContext::new(ctx.array_ctx().to_ids()),
+                ctx: read_ctx,
                 array_tree,
-                host_buffers: Arc::new(host_buffer_map),
+                host_buffers: Arc::new(host_buffers),
             },
         )
         .into_layout())
     }
 }
 
-/// Walk the array tree depth-first and extract buffer data for all `ConstantArray` nodes.
-///
-/// The buffer ordering matches `Array::serialize()` because both use depth-first traversal.
-fn extract_constant_buffers(chunk: &ArrayRef) -> Vec<InlinedBuffer> {
-    let mut result = Vec::new();
-    let mut buffer_idx = 0u32;
-    for array in chunk.depth_first_traversal() {
-        let n = array.nbuffers();
-        if array.encoding_id() == Constant.id() {
-            for buf in array.buffers() {
-                result.push(InlinedBuffer {
-                    buffer_index: buffer_idx,
-                    data: buf.to_vec(),
-                });
-                buffer_idx += 1;
+/// Bounds FSST footer growth per leaf. Constants and sparse fills are not charged to this budget.
+const FSST_INLINE_BYTES_MAX: usize = 4 * 1024;
+
+/// Collect buffers that deserializers need on the host. Use the serialized tree: a serializer
+/// can replace the input array's buffers and children when writing an older encoding.
+fn extract_host_buffers(
+    chunks: &[ByteBuffer],
+    ctx: &ReadContext,
+) -> VortexResult<HashMap<u32, ByteBuffer>> {
+    let aligned = FlatBuffer::align_from(chunks[chunks.len() - 2].clone());
+    let tree = fba::root_as_array(aligned.as_ref())?;
+    let payloads = serialized_payloads(tree, chunks);
+    let mut result = HashMap::new();
+    let mut fsst_bytes_left = FSST_INLINE_BYTES_MAX;
+    let mut nodes = Vec::from_iter(tree.root());
+    while let Some(node) = nodes.pop() {
+        nodes.extend(node.children().unwrap_or_default().iter());
+        let indices = node.buffers().unwrap_or_default();
+        let inlined = match ctx.resolve(node.encoding()) {
+            Some(id) if id == Constant.id() || id == Sparse.id() => indices.len(),
+            Some(id) if id == FSST.id() && indices.len() >= 2 => {
+                // Both FSST layouts store symbols and lengths before the codes.
+                let symbols = payloads[usize::from(indices.get(0))];
+                let lengths = payloads[usize::from(indices.get(1))];
+                // Each entry needs at most 10 extra bytes of protobuf framing.
+                let cost = symbols.len() + lengths.len() + 2 * 10;
+                // Empty tables are never read back, so inlining them saves nothing.
+                if !lengths.is_empty() && cost <= fsst_bytes_left {
+                    fsst_bytes_left -= cost;
+                    2
+                } else {
+                    0
+                }
             }
-        } else {
-            buffer_idx += u32::try_from(n).vortex_expect("buffer count must fit in u32");
+            _ => 0,
+        };
+        for idx in indices.iter().take(inlined) {
+            let payload = payloads[usize::from(idx)];
+            result.insert(u32::from(idx), ByteBuffer::copy_from(payload));
         }
     }
-    result
+    Ok(result)
+}
+
+/// Index payload chunks by wire buffer index. Chunks start with an alignment marker, and each
+/// payload may follow a padding chunk.
+fn serialized_payloads<'a>(tree: fba::Array<'_>, chunks: &'a [ByteBuffer]) -> Vec<&'a ByteBuffer> {
+    let mut chunks = chunks[1..].iter();
+    let descriptors = tree.buffers().unwrap_or_default();
+    descriptors
+        .iter()
+        .map(|desc| {
+            let payload = chunks
+                .nth(usize::from(desc.padding() != 0))
+                .vortex_expect("serialized buffer payload");
+            debug_assert_eq!(payload.len(), desc.length() as usize);
+            payload
+        })
+        .collect()
 }
 
 /// Rows per block that [`cuda_write_strategy`] writes when given zero `block_rows`.
@@ -650,18 +654,34 @@ pub fn register_cuda_layout(session: &VortexSession) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
     use futures::TryStreamExt;
     use rstest::rstest;
     use vortex::VortexSessionDefault;
+    use vortex::array::ArrayContext;
+    use vortex::array::ExecutionCtx;
     use vortex::array::IntoArray;
+    use vortex::array::arrays::Bool;
+    use vortex::array::arrays::BoolArray;
+    use vortex::array::arrays::ConstantArray;
     use vortex::array::arrays::Dict;
     use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::StructArray;
+    use vortex::array::arrays::VarBinArray;
     use vortex::array::arrays::struct_::StructArrayExt;
     use vortex::array::assert_arrays_eq;
+    use vortex::array::buffer::BufferHandle;
+    use vortex::array::test_harness::DeviceBytes;
+    use vortex::buffer::BitBuffer;
+    use vortex::buffer::Buffer;
     use vortex::buffer::ByteBufferMut;
     use vortex::editions::CORE_2025_05_0;
     use vortex::editions::ComponentKind;
+    use vortex::expr::cast;
+    use vortex::expr::is_not_null;
+    use vortex::expr::root;
     use vortex::file::OpenOptionsSessionExt;
     use vortex::file::VortexFile;
     use vortex::file::WriteOptionsSessionExt;
@@ -669,8 +689,236 @@ mod tests {
     use vortex::io::runtime::current::CurrentThreadRuntime;
     use vortex::io::session::RuntimeSessionExt;
     use vortex::layout::scan::split_by::SplitBy;
+    use vortex::layout::segments::SegmentFuture;
 
     use super::*;
+
+    struct DeviceSegment {
+        buffer: BufferHandle,
+        requests: AtomicUsize,
+    }
+
+    impl SegmentSource for DeviceSegment {
+        fn request(&self, _id: SegmentId) -> SegmentFuture {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            futures::future::ready(Ok(self.buffer.clone())).boxed()
+        }
+    }
+
+    fn device_bool_reader(fail_copy: bool) -> VortexResult<(LayoutReaderRef, Arc<DeviceSegment>)> {
+        let session = VortexSession::default();
+        let ctx = ArrayContext::empty();
+        // Logical rows 2, 6 and 12 are true, with a five-bit offset in the segment.
+        let bits = BitBuffer::from_indices(24, [7, 11, 17]).slice(5..21);
+        let array = BoolArray::from(bits).into_array();
+        let buffers = array.serialize(&ctx, &session, &SerializeOptions::default())?;
+        let segment_id = SegmentId::from(0);
+        let layout = LayoutParts::new(
+            CudaFlat,
+            array.dtype().clone(),
+            16,
+            vec![segment_id],
+            layout_children(Vec::new()),
+            CudaFlatData {
+                segment_id,
+                ctx: ReadContext::new(ctx.to_ids()),
+                array_tree: buffers[buffers.len() - 2].clone(),
+                host_buffers: Default::default(),
+            },
+        )
+        .into_typed();
+        let segment = Arc::new(DeviceSegment {
+            buffer: BufferHandle::new_device(Arc::new(DeviceBytes {
+                bytes: buffers.into_iter().flatten().collect(),
+                fail_copy,
+            })),
+            requests: AtomicUsize::new(0),
+        });
+        let reader = layout.new_reader(
+            "bool".into(),
+            Arc::<DeviceSegment>::clone(&segment),
+            &session,
+            &Default::default(),
+        )?;
+        Ok((reader, segment))
+    }
+
+    #[tokio::test]
+    async fn test_filter_all_false_skips_segment_read() -> VortexResult<()> {
+        let (reader, segment) = device_bool_reader(true)?;
+        let expr = root().bind(reader.dtype())?;
+        let ready = MaskFuture::ready(Mask::new_false(16));
+        let result = reader.filter_evaluation(&(0..16), &expr, ready)?;
+        assert!(result.await?.all_false());
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 0);
+
+        let pending = MaskFuture::new(16, async {
+            tokio::task::yield_now().await;
+            Ok(Mask::new_false(16))
+        });
+        let mut result = reader.filter_evaluation(&(0..16), &expr, pending)?;
+        assert!(futures::poll!(&mut result).is_pending());
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 0);
+        assert!(result.await?.all_false());
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_filter_skips_unused_device_bits() -> VortexResult<()> {
+        // A non-nullable column's validity is known even if copying its values would fail.
+        let (reader, _) = device_bool_reader(true)?;
+        let expr = is_not_null(root()).bind(reader.dtype())?;
+        let pending = MaskFuture::new(16, async { Ok(Mask::new_true(16)) });
+        let result = reader.filter_evaluation(&(0..16), &expr, pending)?.await?;
+        assert!(result.all_true());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_filter_device_bool_predicate() -> VortexResult<()> {
+        let (reader, segment) = device_bool_reader(false)?;
+        let expr = root().bind(reader.dtype())?;
+
+        // A pending filter must not prevent a ready one from registering the shared read.
+        let pending = MaskFuture::new(16, async { Ok(Mask::new_true(16)) });
+        let pending = reader.filter_evaluation(&(0..16), &expr, pending)?;
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 0);
+        let dense = MaskFuture::ready(Mask::from_indices(16, [1, 2, 4, 8, 12]));
+        let result = reader.filter_evaluation(&(0..16), &expr, dense)?;
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(result.await?, Mask::from_indices(16, [2, 12]));
+        assert_eq!(pending.await?, Mask::from_indices(16, [2, 6, 12]));
+
+        // The slice starts one bit into the second byte. Widening nullability must not
+        // access the device bits while optimizing the predicate.
+        let nullable = cast(root(), reader.dtype().as_nullable()).bind(reader.dtype())?;
+        for predicate in [&expr, &nullable] {
+            let sparse = MaskFuture::ready(Mask::from_indices(12, [1, 8]));
+            let result = reader
+                .filter_evaluation(&(4..16), predicate, sparse)?
+                .await?;
+            assert_eq!(result, Mask::from_indices(12, [8]));
+        }
+
+        let all = MaskFuture::ready(Mask::new_true(16));
+        let projected = reader.projection_evaluation(&(0..16), &expr, all)?.await?;
+        let len = projected.len();
+        let parts = projected.downcast::<Bool>().into_data().into_parts(len);
+        assert!(parts.bits.is_on_device());
+        assert_eq!(parts.meta.offset(), 5);
+        assert_eq!(segment.requests.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    fn fsst_node(
+        symbols: Range<u64>,
+        symbol_len: u8,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<ArrayRef> {
+        let symbols = Buffer::from_iter(symbols.map(u64::to_le));
+        let lengths = ByteBuffer::full(symbol_len, symbols.len());
+        // An escaped literal is valid even when the table is empty.
+        let codes = VarBinArray::from_bytes(vec![b"\xff!"]);
+        Ok(FSST::try_new(
+            codes.dtype().clone(),
+            Buffer::from_byte_buffer(symbols.into_byte_buffer()),
+            lengths,
+            codes,
+            PrimitiveArray::from_iter([1u32]).into_array(),
+            ctx,
+        )?
+        .into_array())
+    }
+
+    fn serialized_host_buffers(
+        array: StructArray,
+        session: &VortexSession,
+    ) -> VortexResult<HashMap<u32, ByteBuffer>> {
+        let ctx = ArrayContext::empty();
+        let chunks = array.into_array().serialize(
+            &ctx,
+            session,
+            &SerializeOptions {
+                offset: 1,
+                include_padding: true,
+            },
+        )?;
+        // Offset 1 misaligns the payloads, so the index mapping must skip padding chunks.
+        let tree = FlatBuffer::align_from(chunks[chunks.len() - 2].clone());
+        let descriptors = fba::root_as_array(tree.as_ref())?
+            .buffers()
+            .unwrap_or_default();
+        assert!(descriptors.iter().any(|desc| desc.padding() > 0));
+        extract_host_buffers(&chunks, &ReadContext::new(ctx.to_ids()))
+    }
+
+    #[test]
+    fn test_inline_sparse_fill_without_patch_buffers() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let sparse = Sparse::try_new(
+            PrimitiveArray::from_iter([1u32, 3]).into_array(),
+            PrimitiveArray::from_iter([10i32, 20]).into_array(),
+            5,
+            Scalar::from(42i32),
+            &mut session.create_execution_ctx(),
+        )?
+        .into_array();
+        let array = StructArray::from_fields(&[("sparse", sparse.clone())])?;
+
+        let host = serialized_host_buffers(array, &session)?;
+        assert_eq!(host.len(), 1);
+        assert_eq!(host[&0], sparse.buffers()[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_inline_only_constant_and_nonempty_fsst_table() -> VortexResult<()> {
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let scalar = ConstantArray::new("c".repeat(FSST_INLINE_BYTES_MAX), 1).into_array();
+        let fsst = fsst_node(1..3, 1, &mut ctx)?;
+        let array = StructArray::from_fields(&[
+            ("scalar", scalar.clone()),
+            ("strings", fsst.clone()),
+            ("empty_table", fsst_node(0..0, 1, &mut ctx)?),
+        ])?;
+
+        let host = serialized_host_buffers(array, &session)?;
+        let buffers = fsst.buffers();
+        assert_eq!(host.len(), 3);
+        assert_eq!(host[&0], scalar.buffers()[0]);
+        assert_eq!(host[&1], buffers[0]); // Symbols
+        assert_eq!(host[&2], buffers[1]); // Symbol lengths
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::both_fit(2, 2)]
+    #[case::only_one_fits(230, 1)] // Two 2,070-byte tables exceed `FSST_INLINE_BYTES_MAX`.
+    fn test_fsst_budget_keeps_whole_tables(
+        #[case] table_len: u64,
+        #[case] expected: usize,
+    ) -> VortexResult<()> {
+        let session = VortexSession::default();
+        let mut ctx = session.create_execution_ctx();
+        let left = fsst_node(1..1 + table_len, 1, &mut ctx)?;
+        let right = fsst_node(257..257 + table_len, 2, &mut ctx)?;
+        let array = StructArray::from_fields(&[("left", left.clone()), ("right", right.clone())])?;
+        let host = serialized_host_buffers(array, &session)?;
+
+        let has_table = |node: &ArrayRef| {
+            node.buffers()[..2]
+                .iter()
+                .all(|buffer| host.values().any(|inlined| inlined == buffer))
+        };
+        assert_eq!(host.len(), 2 * expected);
+        assert_eq!(
+            [left, right].iter().filter(|node| has_table(node)).count(),
+            expected
+        );
+        Ok(())
+    }
 
     fn repeated_ids(unique: i64, rows: usize) -> VortexResult<ArrayRef> {
         // Wide, shuffled values favor dictionaries over bitpacking and FoR.
@@ -784,7 +1032,7 @@ mod tests {
                     assert!(
                         session
                             .enabled_component_ids(ComponentKind::Layout)
-                            .contains(&CudaFlat.id())
+                            .contains(&VTable::id(&CudaFlat))
                     );
                 });
             }

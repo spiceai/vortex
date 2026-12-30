@@ -35,10 +35,10 @@ use crate::arrays::varbinview::VarBinViewArrayExt;
 use crate::builders::ArrayBuilder;
 use crate::dtype::DType;
 use crate::dtype::OffsetBuilderPType;
-use crate::expr::stats::Precision;
-use crate::expr::stats::Stat;
 use crate::match_each_integer_ptype;
 use crate::scalar::Scalar;
+use crate::stats::Precision;
+use crate::stats::Stat;
 use crate::validity::Validity;
 
 /// Builder for [`VarBinArray`] values with `O`-typed offsets.
@@ -316,6 +316,8 @@ impl<O: OffsetBuilderPType> VarBinBuilder<O> {
     /// store plus one `memcpy` per value. A caller whose values only exist as a stream can still
     /// use this by pulling from the stream inside `value`: the rows are visited in ascending
     /// order.
+    // Keep this boundary out of large callers so LLVM inlines the per-row `value` callback.
+    #[inline(never)]
     pub fn append_valid_slices<'a, F>(
         &mut self,
         num_bytes: usize,
@@ -413,7 +415,9 @@ impl<O: OffsetBuilderPType> VarBinBuilder<O> {
 
         let offsets = self.offsets.take();
         self.offsets.push(O::zero());
-        let offsets = PrimitiveArray::new(offsets.freeze(), Validity::NonNullable);
+        // SAFETY: a non-nullable validity carries no length to match against the offsets.
+        let offsets =
+            unsafe { PrimitiveArray::new_unchecked(offsets.freeze(), Validity::NonNullable) };
         let data = self.data.take();
         let nulls = self.validity.take().freeze();
 
@@ -737,10 +741,10 @@ mod tests {
     use crate::builders::ArrayBuilder;
     use crate::dtype::DType;
     use crate::dtype::Nullability::Nullable;
-    use crate::expr::stats::Precision;
-    use crate::expr::stats::Stat;
-    use crate::expr::stats::StatsProviderExt;
     use crate::scalar::Scalar;
+    use crate::stats::Precision;
+    use crate::stats::Stat;
+    use crate::stats::StatsProviderExt;
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
 

@@ -11,6 +11,10 @@ independently. The companion pages explain the configuration and the reasoning b
   edition, wire format, and reader version.
 - [Edition registry](versioning/editions.md) lists the permitted wire IDs and minimum versions for
   each edition.
+- [Designing wire contracts](versioning/wire-contracts.md) explains how to design a format so that
+  later versions can extend it without older readers misreading their output.
+- [Data type families and array wire IDs](versioning/array-wire-ids.md) explains how patches use
+  separate wire contracts while sharing one in-memory encoding.
 
 An array's _encoding_ describes its in-memory representation, whereas its _wire format_ defines how
 to interpret its serialized metadata, buffers, and children. A _wire ID_ identifies that contract.
@@ -75,11 +79,11 @@ forbids, or a custom strategy can choose an unsupported layout. The
 selection.
 
 [Draft editions](versioning/editions.md#draft-editions) have no frozen compatibility guarantee,
-and their members can change or be removed. The
-[unstable edition](versioning/editions.md#unstable), `UNSTABLE`, is a draft that never
-freezes, so the wire contracts of its members can also change under existing IDs. It accepts
-plugin-defined members. Readers need matching implementations for those formats. Custom wire formats
-written with edition checks disabled also fall outside the guarantee.
+and their members can change or be removed. Two drafts never freeze.
+[`preview`](versioning/editions.md#preview) holds settled wire contracts for broader testing.
+[`unstable`](versioning/editions.md#unstable) accepts experimental formats from Vortex and plugins.
+Their wire contracts can change under existing IDs, so readers need matching implementations.
+Custom wire formats written with edition checks disabled also fall outside the guarantee.
 
 ## Upgrades
 
@@ -101,4 +105,6 @@ versioning/using-editions
 versioning/design
 versioning/compatibility
 versioning/editions
+versioning/wire-contracts
+versioning/array-wire-ids
 ```

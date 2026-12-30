@@ -26,7 +26,12 @@ mod tests {
     use crate::Sequence;
     use crate::SequenceArray;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+        let session = VortexSession::empty();
+        crate::initialize(&session);
+        vortex_aggregates::initialize(&session);
+        session
+    });
 
     #[rstest]
     // Basic sequence arrays - A[i] = base + i * multiplier

@@ -22,7 +22,7 @@ name = "vortex_duckdb"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 custom-labels = { workspace = true }
 
 [dependencies]
@@ -41,6 +41,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 url = { workspace = true }
 vortex = { workspace = true, features = [
+    "custom-labels",
     "files",
     "hf",
     "tokio",
@@ -51,6 +52,7 @@ vortex-spatial = { workspace = true }
 vortex-utils = { workspace = true, features = ["dashmap"] }
 
 [features]
+_test-harness = []
 opendal = ["vortex/opendal"]
 static-extensions = []
 
@@ -58,13 +60,15 @@ static-extensions = []
 anyhow = { workspace = true }
 divan = { workspace = true }
 geo-types = { workspace = true }
-jiff = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
 tempfile = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { path = "../vortex-array", default-features = false, features = [
+    "_test-harness",
+] }
 vortex-duckdb = { path = ".", features = ["static-extensions"] }
-vortex-sequence = { workspace = true }
+vortex-json = { path = "../vortex-extensions/vortex-json", default-features = false }
+vortex-sequence = { path = "../encodings/sequence", default-features = false }
 wkb = { workspace = true }
 
 [[bench]]

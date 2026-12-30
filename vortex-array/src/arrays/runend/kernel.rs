@@ -21,15 +21,18 @@ use crate::arrays::runend::RunEnd;
 use crate::arrays::runend::array::RunEndArrayExt;
 use crate::arrays::runend::array::RunEndArraySlotsExt;
 use crate::arrays::runend::compute::take_from::RunEndTakeFrom;
+use crate::arrays::runend::rules::RunEndScalarFnRule;
+use crate::arrays::scalar_fn::AnyScalarFn;
 use crate::kernel::ExecuteParentKernel;
 use crate::optimizer::kernels::ArrayKernelsExt;
 use crate::scalar_fn::ScalarFnVTable;
-use crate::scalar_fn::fns::binary::Binary;
-use crate::scalar_fn::fns::binary::CompareExecuteAdaptor;
+use crate::scalar_fn::builtin::compare::Compare;
+use crate::scalar_fn::builtin::compare::CompareExecuteAdaptor;
 
 pub(super) fn initialize(session: &VortexSession) {
     let kernels = session.kernels();
-    kernels.register_execute_parent_kernel(Binary.id(), RunEnd, CompareExecuteAdaptor(RunEnd));
+    kernels.register_execute_parent_kernel(Compare.id(), RunEnd, CompareExecuteAdaptor(RunEnd));
+    kernels.register_execute_parent_kernel(AnyScalarFn.id(), RunEnd, RunEndScalarFnRule);
     kernels.register_execute_parent_kernel(Slice.id(), RunEnd, RunEndSliceKernel);
     kernels.register_execute_parent_kernel(Filter.id(), RunEnd, FilterExecuteAdaptor(RunEnd));
     kernels.register_execute_parent_kernel(Dict.id(), RunEnd, TakeExecuteAdaptor(RunEnd));
@@ -57,30 +60,35 @@ impl ExecuteParentKernel<RunEnd> for RunEndSliceKernel {
     }
 }
 
-fn slice(
+pub(super) fn slice(
     array: ArrayView<'_, RunEnd>,
     range: Range<usize>,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrayRef> {
     let new_length = range.len();
 
-    let slice_begin = array.find_physical_index(range.start, ctx)?;
-    let slice_end = array.find_slice_end_index(range.end, ctx)?;
+    let Range {
+        start: slice_begin,
+        end: slice_end,
+    } = array.find_physical_range(range.clone(), ctx)?;
 
-    // If the sliced range contains only a single run, opt to return a ConstantArray.
-    if slice_begin + 1 == slice_end {
+    let is_single_run = slice_begin + 1 == slice_end;
+    if is_single_run && !array.dtype().is_nested() {
         let value = array.values().execute_scalar(slice_begin, ctx)?;
-        return Ok(ConstantArray::new(value, new_length).into_array());
+        Ok(ConstantArray::new(value, new_length).into_array())
+    } else if is_single_run && new_length == 1 {
+        // Return the nested row directly to avoid materializing its elements as scalars.
+        array.values().slice(slice_begin..slice_end)
+    } else {
+        // SAFETY: Both children retain exactly the runs covering the requested logical range.
+        Ok(unsafe {
+            RunEnd::new_unchecked(
+                array.ends().slice(slice_begin..slice_end)?,
+                array.values().slice(slice_begin..slice_end)?,
+                range.start + array.offset(),
+                new_length,
+            )
+            .into_array()
+        })
     }
-
-    // SAFETY: we maintain the ends invariant in our slice implementation
-    Ok(unsafe {
-        RunEnd::new_unchecked(
-            array.ends().slice(slice_begin..slice_end)?,
-            array.values().slice(slice_begin..slice_end)?,
-            range.start + array.offset(),
-            new_length,
-        )
-        .into_array()
-    })
 }

@@ -19,9 +19,12 @@ workspace = true
 itertools = { workspace = true }
 num-traits = { workspace = true }
 prost = { workspace = true }
+vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
+vortex-compute = { workspace = true }
 vortex-error = { workspace = true }
+vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
@@ -30,8 +33,9 @@ divan = { workspace = true }
 itertools = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
-vortex-arrow = { workspace = true }
+vortex-array = { path = "../../vortex-array", default-features = false, features = ["_test-harness"] }
+vortex-arrow = { path = "../../vortex-arrow", default-features = false }
+vortex-temporal = { path = "../../vortex-extensions/vortex-temporal", default-features = false }
 
 [[bench]]
 name = "sparse_canonical"
@@ -39,4 +43,8 @@ harness = false
 
 [[bench]]
 name = "sparse_pushdown"
+harness = false
+
+[[bench]]
+name = "sparse_dict_codes"
 harness = false

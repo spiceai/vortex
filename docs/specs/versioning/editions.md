@@ -6,6 +6,10 @@ earlier editions in the same family. See [Using editions](using-editions.md) for
 
 ## Frozen `core` editions
 
+A format must be in a frozen `core` edition before the default compressor emits it without extra
+configuration; see [Compression](design.md#compression) for how the compressor filters schemes
+against enabled editions.
+
 The origin of every edition below is `vortex`. Each minimum refers to the shared version of the
 Vortex Rust crates, including the `vortex` crate.
 
@@ -23,7 +27,8 @@ Minimum Vortex Rust crate version: `0.36.0`.
 
 ### `core2025.06.0`
 
-Minimum Vortex Rust crate version: `0.40.0`.
+Minimum Vortex Rust crate version: `0.42.0`. Earlier releases `0.40.0` and `0.41.x` do not register
+`vortex.pco` or `vortex.zstd` in the default read path.
 
 - `array`: `vortex.pco`, `vortex.sequence`, `vortex.zstd`
 
@@ -69,13 +74,22 @@ independent plugin projects state their own policy.
 
 ### `unstable`
 
-`UNSTABLE` is a draft edition that never freezes. It holds formats whose contracts are still
+`UNSTABLE` is a rolling edition that never freezes. It holds formats whose contracts are still
 changing, so its members and their wire contracts can change under the same IDs. Plugins can add
 members through ordinary edition inclusions.
 
-### `preview2026.08.0`
+- `array`: `vortex.binned`, `vortex.patched.bool`, `vortex.patched.float`, `vortex.patched.integer`, `vortex.pivco`
+- `layout`: `vortex.variant`, `vortex.zoned.v2`
+- `dtype`: `vortex.duration`, `vortex.enum`
+- `aggregate`: `vortex.approx_distinct.hll`, `vortex.variant_keys`
 
-This edition currently adds no components.
+### `preview`
+
+`PREVIEW` is a rolling edition that never freezes. It holds formats with settled wire contracts
+for broader testing before they enter a dated `core` edition.
+
+- `array`: `fastlanes.delta`, `vortex.decimal_byte_parts.v2`, `vortex.fixed_size_binary`, `vortex.widen`
+- `aggregate`: `vortex.uncompressed_size_in_bytes`
 
 ### `tensor2026.04.0`
 
@@ -107,7 +121,7 @@ four kinds of component:
 | ------------------- | -------------------------------------------------------------------------------------- |
 | Arrays              | Check the serializer's returned wire ID and every serialized child recursively.        |
 | Layouts             | Check every serialized layout ID. The writing strategy must use permitted layouts.     |
-| Extension dtypes    | Check all extension dtypes in the schema, including nested ones, before writing bytes. |
+| Dtypes              | Check extension dtypes and edition-gated built-in dtypes in the schema, including nested dtypes, before writing bytes. |
 | Aggregate functions | Check every function stored in a zone map against the edition and its format contract. |
 
 A forbidden zone-map aggregate causes the write to fail. Silently omitting it would change which
@@ -140,7 +154,7 @@ ID and a later edition.
 
 ## Freezing an edition
 
-A draft edition other than `UNSTABLE` can freeze when its origin publishes the code that first
+A dated draft edition can freeze when its origin publishes the code that first
 supports all its members. For `core`, this is a Vortex Rust crate release. Independent plugins use
 their own versions.
 
@@ -153,6 +167,10 @@ A frozen edition's membership, origin, and minimum version stay fixed. Deprecati
 writers from choosing it, but readers must retain support because existing files can contain it.
 
 ## Maintaining edition records
+
+Each change to an edition, such as adding, moving, or removing a member or freezing an edition, goes
+in its own pull request labeled `changelog/edition`, so it appears under its own heading in the
+release notes.
 
 Default declarations live in `vortex-edition/src/declarations/`. Optional modules keep declarations
 with their implementation code. The exported TOML records are under `vortex/editions/`, grouped by
@@ -172,5 +190,5 @@ family.
 
 CI's `check-editions` command rejects changes to frozen records, including renames, unfreezing, and
 deletion, so changes to permitted wire formats require a later edition. The command also rejects a
-new edition that does not follow its family's chronology. Draft records, including `UNSTABLE`, can
-change or be deleted.
+new dated edition that does not follow its family's chronology. Draft records, including
+`preview` and `unstable`, can change or be deleted.

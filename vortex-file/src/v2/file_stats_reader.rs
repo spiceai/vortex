@@ -13,20 +13,19 @@ use std::sync::Arc;
 use vortex_array::MaskFuture;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::ExactBoundExpr;
-use vortex_array::scalar_fn::fns::dynamic::DynamicExprUpdates;
 use vortex_error::VortexError;
 use vortex_error::VortexResult;
 use vortex_error::vortex_err;
+use vortex_expr::BoundExpression;
+use vortex_functions::dynamic::DynamicExprUpdates;
 use vortex_layout::ArrayFuture;
 use vortex_layout::LayoutReader;
 use vortex_layout::LayoutReaderRef;
 use vortex_layout::RowSplits;
 use vortex_layout::SplitRange;
+use vortex_layout::expr_cache::WeakExprCache;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
-use vortex_utils::aliases::dash_map::DashMap;
 
 use crate::FileStatistics;
 use crate::pruning::is_falsified_by_file_stats;
@@ -46,8 +45,8 @@ pub struct FileStatsLayoutReader {
     child: LayoutReaderRef,
     file_stats: FileStatistics,
     session: VortexSession,
-    prune_cache: Arc<DashMap<ExactBoundExpr, CachedProof>>,
-    satisfaction_cache: Arc<DashMap<ExactBoundExpr, CachedProof>>,
+    prune_cache: Arc<WeakExprCache<CachedProof>>,
+    satisfaction_cache: Arc<WeakExprCache<CachedProof>>,
 }
 
 impl FileStatsLayoutReader {
@@ -57,11 +56,8 @@ impl FileStatsLayoutReader {
             child,
             file_stats,
             session,
-            prune_cache: Arc::new(DashMap::with_hasher_and_shard_amount(Default::default(), 8)),
-            satisfaction_cache: Arc::new(DashMap::with_hasher_and_shard_amount(
-                Default::default(),
-                8,
-            )),
+            prune_cache: Arc::new(WeakExprCache::with_shard_amount(8)),
+            satisfaction_cache: Arc::new(WeakExprCache::with_shard_amount(8)),
         }
     }
 
@@ -89,6 +85,29 @@ impl LayoutReader for FileStatsLayoutReader {
         self.child.row_count()
     }
 
+    fn can_prune_file(&self, expr: &BoundExpression) -> VortexResult<bool> {
+        is_falsified_cached(
+            &self.prune_cache,
+            &self.child,
+            &self.file_stats,
+            &self.session,
+            expr,
+        )
+    }
+
+    fn split_pruning_evaluation(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+        mask: Mask,
+    ) -> VortexResult<MaskFuture> {
+        self.child.split_pruning_evaluation(row_range, expr, mask)
+    }
+
+    fn split_pruning_is_statistics(&self, expr: &BoundExpression) -> VortexResult<bool> {
+        self.child.split_pruning_is_statistics(expr)
+    }
+
     fn register_splits(
         &self,
         field_mask: &[FieldMask],
@@ -108,7 +127,7 @@ impl LayoutReader for FileStatsLayoutReader {
         // Splits of a scan share the bound tree, so they share a cache key.
         let cached = self
             .prune_cache
-            .get(&ExactBoundExpr(expr.clone()))
+            .get_cloned(expr)
             .map(|proof| (proof.updates.is_none(), proof.latest));
         match cached {
             Some((true, Some((_, true)))) => return Ok(MaskFuture::ready(Mask::new_false(len))),
@@ -137,15 +156,7 @@ impl LayoutReader for FileStatsLayoutReader {
         let expr = expr.clone();
         let row_range = row_range.clone();
         Ok(MaskFuture::new(mask.len(), async move {
-            let pruned = {
-                let mut entry = cache
-                    .entry(ExactBoundExpr(expr.clone()))
-                    .or_insert_with(|| CachedProof::new(&expr));
-                entry.evaluate(|| {
-                    is_falsified_by_file_stats(&expr, child.row_count(), &file_stats, &session)
-                })?
-            };
-            if pruned {
+            if is_falsified_cached(&cache, &child, &file_stats, &session, &expr)? {
                 Ok(Mask::new_false(mask.len()))
             } else {
                 child.pruning_evaluation(&row_range, &expr, mask)?.await
@@ -170,16 +181,10 @@ impl LayoutReader for FileStatsLayoutReader {
             if mask.all_false() {
                 return Ok(mask);
             }
-            let satisfied = {
-                let mut entry = cache
-                    .entry(ExactBoundExpr(expr.clone()))
-                    .or_insert_with(|| CachedProof::new(&expr));
-                entry
-                    .evaluate(|| {
-                        is_satisfied_by_file_stats(&expr, child.row_count(), &file_stats, &session)
-                    })
-                    .unwrap_or(false)
-            };
+            let satisfied = evaluate_cached(&cache, &expr, || {
+                is_satisfied_by_file_stats(&expr, child.row_count(), &file_stats, &session)
+            })
+            .unwrap_or(false);
             if satisfied {
                 Ok(mask)
             } else {
@@ -204,21 +209,54 @@ impl LayoutReader for FileStatsLayoutReader {
     }
 }
 
+/// Returns whether file statistics falsify `expr`, with a cache for each dynamic producer version.
+fn is_falsified_cached(
+    cache: &WeakExprCache<CachedProof>,
+    child: &LayoutReaderRef,
+    file_stats: &FileStatistics,
+    session: &VortexSession,
+    expr: &BoundExpression,
+) -> VortexResult<bool> {
+    evaluate_cached(cache, expr, || {
+        is_falsified_by_file_stats(expr, child.row_count(), file_stats, session)
+    })
+}
+
+/// Evaluates `proof` through the cached proof of `expr`.
+///
+/// A hit probes the cache with the borrowed expression. Misses insert a weak key and periodically
+/// sweep entries whose expressions no scan holds anymore.
+fn evaluate_cached(
+    cache: &WeakExprCache<CachedProof>,
+    expr: &BoundExpression,
+    proof: impl FnOnce() -> VortexResult<bool>,
+) -> VortexResult<bool> {
+    cache.with_entry_mut(
+        expr,
+        || CachedProof::new(expr),
+        |entry| entry.evaluate(proof),
+    )
+}
+
+#[derive(Clone)]
 struct CachedProof {
-    updates: Option<DynamicExprUpdates>,
+    updates: Option<Arc<DynamicExprUpdates>>,
     latest: Option<(u64, bool)>,
 }
 
 impl CachedProof {
     fn new(expr: &BoundExpression) -> Self {
         Self {
-            updates: DynamicExprUpdates::new(expr),
+            updates: DynamicExprUpdates::new(expr).map(Arc::new),
             latest: None,
         }
     }
 
     fn evaluate(&mut self, proof: impl FnOnce() -> VortexResult<bool>) -> VortexResult<bool> {
-        let version = self.updates.as_ref().map_or(0, DynamicExprUpdates::version);
+        let version = self
+            .updates
+            .as_deref()
+            .map_or(0, DynamicExprUpdates::version);
         if let Some((previous, proven)) = self.latest
             && previous == version
         {
@@ -226,7 +264,12 @@ impl CachedProof {
         }
         let proven = proof()?;
         // A proof evaluated across a producer update must not suppress the current filter.
-        if self.updates.as_ref().map_or(0, DynamicExprUpdates::version) != version {
+        if self
+            .updates
+            .as_deref()
+            .map_or(0, DynamicExprUpdates::version)
+            != version
+        {
             return Ok(false);
         }
         self.latest = Some((version, proven));
@@ -239,43 +282,47 @@ mod tests {
     use std::fmt::Display;
     use std::fmt::Formatter;
     use std::sync::Arc;
-    use std::sync::LazyLock;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
+    use vortex_aggregates::max::Max;
+    use vortex_aggregates::min::Min;
+    use vortex_aggregates::null_count::NullCount;
     use vortex_array::ArrayContext;
     use vortex_array::IntoArray as _;
     use vortex_array::aggregate_fn::AggregateFnVTableExt;
     use vortex_array::aggregate_fn::EmptyOptions;
     use vortex_array::aggregate_fn::NumericalAggregateOpts;
-    use vortex_array::aggregate_fn::fns::max::Max;
-    use vortex_array::aggregate_fn::fns::min::Min;
-    use vortex_array::aggregate_fn::fns::null_count::NullCount;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::StructArray;
-    use vortex_array::arrays::datetime::TemporalData;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::FieldPath;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::expr::checked_add;
-    use vortex_array::expr::dynamic_expression;
-    use vortex_array::expr::get_item;
-    use vortex_array::expr::gt;
-    use vortex_array::expr::is_not_null;
-    use vortex_array::expr::is_null;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::root;
-    use vortex_array::expr::stats::Precision;
-    use vortex_array::extension::datetime::TimeUnit;
     use vortex_array::scalar::Scalar;
-    use vortex_array::scalar_fn::fns::dynamic_expression::DynamicExpressionSource;
-    use vortex_array::scalar_fn::fns::dynamic_expression::input_field_name;
+    use vortex_array::scalar_fn::ScalarFnId;
+    use vortex_array::scalar_fn::ScalarFnVTable;
+    use vortex_array::scalar_fn::builtin::compare::Compare;
+    use vortex_array::stats::Precision;
+    use vortex_array::stream::ArrayStreamExt as _;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
+    use vortex_expr::cast;
+    use vortex_expr::checked_add;
+    use vortex_expr::get_item;
+    use vortex_expr::gt;
+    use vortex_expr::is_not_null;
+    use vortex_expr::lit;
+    use vortex_expr::root;
+    use vortex_expr::stats::StatsSessionExt;
+    use vortex_expr::stats::rewrite::StatsRewriteRule;
+    use vortex_functions::dynamic_expression::DynamicExpressionSource;
+    use vortex_functions::dynamic_expression::input_field_name;
+    use vortex_functions::expr::dynamic_expression;
+    use vortex_functions::expr::is_null;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSession;
     use vortex_io::session::RuntimeSessionExt;
@@ -285,6 +332,7 @@ mod tests {
     use vortex_layout::layouts::file_stats::AggregateStats;
     use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::layouts::table::TableStrategy;
+    use vortex_layout::scan::scan_builder::ScanBuilder;
     use vortex_layout::segments::SegmentFuture;
     use vortex_layout::segments::SegmentId;
     use vortex_layout::segments::SegmentSink;
@@ -295,14 +343,21 @@ mod tests {
     use vortex_layout::session::LayoutSession;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_temporal::arrays::TemporalData;
+    use vortex_temporal::datetime::TimeUnit;
 
     use super::*;
 
-    static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-        VortexSession::empty()
+    /// Each test needs its own session: clones of a session share state, and `with_handle`
+    /// stores the test's runtime handle in it.
+    fn new_session() -> VortexSession {
+        let session = VortexSession::empty()
             .with::<LayoutSession>()
-            .with::<RuntimeSession>()
-    });
+            .with::<RuntimeSession>();
+        vortex_temporal::initialize(&session);
+        vortex_functions::initialize(&session);
+        session
+    }
 
     struct CountingSegments(Arc<TestSegments>, AtomicUsize);
 
@@ -372,7 +427,7 @@ mod tests {
     #[test]
     fn pruning_when_filter_out_of_range() -> VortexResult<()> {
         block_on(|handle| async {
-            let session = SESSION.clone().with_handle(handle);
+            let session = new_session().with_handle(handle);
             let ctx = ArrayContext::empty();
             let segments = Arc::new(TestSegments::default());
             let (ptr, eof) = SequenceId::root().split();
@@ -393,10 +448,10 @@ mod tests {
                 )
                 .await?;
 
-            let child = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+            let child = layout.new_reader("".into(), segments, &session, &Default::default())?;
 
             let reader =
-                FileStatsLayoutReader::new(child, test_file_stats(0, 100), SESSION.clone());
+                FileStatsLayoutReader::new(child, test_file_stats(0, 100), session.clone());
 
             // col > 200 should be prunable since max is 100.
             let expr = gt(get_item("col", root()), lit(200i32)).bind(reader.dtype())?;
@@ -409,9 +464,51 @@ mod tests {
     }
 
     #[test]
+    fn prune_cache_drops_expressions_no_scan_holds() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let ctx = ArrayContext::empty();
+            let segments = Arc::new(TestSegments::default());
+            let (ptr, eof) = SequenceId::root().split();
+            let values = PrimitiveArray::from_iter([1i32, 5]);
+            let struct_array = StructArray::from_fields([("col", values.into_array())].as_slice())?;
+            let strategy = TableStrategy::new(
+                Arc::new(FlatLayoutStrategy::default()),
+                Arc::new(FlatLayoutStrategy::default()),
+            );
+            let layout = strategy
+                .write_stream(
+                    ctx.into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    struct_array.into_array().to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await?;
+
+            let child = layout.new_reader("".into(), segments, &session, &Default::default())?;
+            let reader = FileStatsLayoutReader::new(child, test_file_stats(1, 5), session);
+
+            // A reader that outlives its scans sees a new expression from every scan.
+            for _ in 0..WeakExprCache::<CachedProof>::EVICT_INTERVAL {
+                let expr = gt(get_item("col", root()), lit(10i32)).bind(reader.dtype())?;
+                for _ in 0..2 {
+                    let result = reader
+                        .pruning_evaluation(&(0..2), &expr, Mask::new_true(2))?
+                        .await?;
+                    assert_eq!(result, Mask::new_false(2));
+                }
+            }
+            assert_eq!(reader.prune_cache.len(), 1);
+
+            Ok(())
+        })
+    }
+
+    #[test]
     fn dynamic_proofs_refresh_before_reads() -> VortexResult<()> {
         block_on(|handle| async {
-            let session = SESSION.clone().with_handle(handle);
+            let session = new_session().with_handle(handle);
             let ctx = ArrayContext::empty();
             let segments = Arc::new(TestSegments::default());
             let (ptr, eof) = SequenceId::root().split();
@@ -436,12 +533,12 @@ mod tests {
             let child = layout.new_reader(
                 "".into(),
                 Arc::clone(&counted) as Arc<dyn SegmentSource>,
-                &SESSION,
+                &session,
                 &Default::default(),
             )?;
 
             let reader =
-                FileStatsLayoutReader::new(child, test_file_stats(0, 100), SESSION.clone());
+                FileStatsLayoutReader::new(child, test_file_stats(0, 100), session.clone());
 
             // col > 50 should NOT be prunable since max is 100 (some rows could match).
             let expr = gt(get_item("col", root()), lit(50i32)).bind(reader.dtype())?;
@@ -516,7 +613,7 @@ mod tests {
     #[test]
     fn no_pruning_for_computed_expression_stats() -> VortexResult<()> {
         block_on(|handle| async {
-            let session = SESSION.clone().with_handle(handle);
+            let session = new_session().with_handle(handle);
             let ctx = ArrayContext::empty();
             let segments = Arc::new(TestSegments::default());
             let (ptr, eof) = SequenceId::root().split();
@@ -536,9 +633,9 @@ mod tests {
                 )
                 .await?;
 
-            let child = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+            let child = layout.new_reader("".into(), segments, &session, &Default::default())?;
             let reader =
-                FileStatsLayoutReader::new(child, test_file_stats(0, 100), SESSION.clone());
+                FileStatsLayoutReader::new(child, test_file_stats(0, 100), session.clone());
 
             let expr = gt(checked_add(get_item("col", root()), lit(5i32)), lit(102i32))
                 .bind(reader.dtype())?;
@@ -557,7 +654,7 @@ mod tests {
     #[test]
     fn is_null_pruning_on_nullable_timestamp_column() -> VortexResult<()> {
         block_on(|handle| async {
-            let session = SESSION.clone().with_handle(handle);
+            let session = new_session().with_handle(handle);
             let ctx = ArrayContext::empty();
             let segments = Arc::new(TestSegments::default());
             let (ptr, eof) = SequenceId::root().split();
@@ -586,7 +683,7 @@ mod tests {
                 )
                 .await?;
 
-            let child = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+            let child = layout.new_reader("".into(), segments, &session, &Default::default())?;
 
             // File-level stats: 1 null in deleted_at.
             let stats = AggregateStats::new(vec![AggregateStat::from_value(
@@ -599,7 +696,7 @@ mod tests {
                 Arc::from([FieldPath::from_name("deleted_at")]),
             );
 
-            let reader = FileStatsLayoutReader::new(child, file_stats, SESSION.clone());
+            let reader = FileStatsLayoutReader::new(child, file_stats, session.clone());
 
             // `is_null(deleted_at)` — should NOT panic or error due to dtype mismatch.
             let expr = is_null(get_item("deleted_at", root())).bind(reader.dtype())?;
@@ -615,7 +712,7 @@ mod tests {
     #[test]
     fn pruning_is_not_null_when_file_is_all_null() -> VortexResult<()> {
         block_on(|handle| async {
-            let session = SESSION.clone().with_handle(handle);
+            let session = new_session().with_handle(handle);
             let ctx = ArrayContext::empty();
             let segments = Arc::new(TestSegments::default());
             let (ptr, eof) = SequenceId::root().split();
@@ -641,10 +738,10 @@ mod tests {
                 )
                 .await?;
 
-            let child = layout.new_reader("".into(), segments, &SESSION, &Default::default())?;
+            let child = layout.new_reader("".into(), segments, &session, &Default::default())?;
 
             let reader =
-                FileStatsLayoutReader::new(child, test_file_null_count_stats(5), SESSION.clone());
+                FileStatsLayoutReader::new(child, test_file_null_count_stats(5), session.clone());
 
             let expr = is_not_null(get_item("col", root())).bind(reader.dtype())?;
             let mask = Mask::new_true(5);
@@ -728,15 +825,6 @@ mod tests {
         }
     }
 
-    /// A session of the test's own: `with_handle` on a clone of the shared `SESSION` sets the
-    /// handle for every test that shares it.
-    fn own_session(handle: vortex_io::runtime::Handle) -> VortexSession {
-        VortexSession::empty()
-            .with::<LayoutSession>()
-            .with::<RuntimeSession>()
-            .with_handle(handle)
-    }
-
     async fn counting_reader(
         session: &VortexSession,
         values: vortex_buffer::Buffer<i32>,
@@ -777,7 +865,7 @@ mod tests {
     #[test]
     fn a_static_proof_is_answered_without_a_per_split_future() -> VortexResult<()> {
         block_on(|handle| async {
-            let session = own_session(handle);
+            let session = new_session().with_handle(handle);
             let (reader, child) =
                 counting_reader(&session, buffer![1i32, 2, 3, 4, 5], test_file_stats(0, 100))
                     .await?;
@@ -810,7 +898,7 @@ mod tests {
     #[test]
     fn a_cold_dynamic_pruning_request_leaves_the_producer_untouched() -> VortexResult<()> {
         block_on(|handle| async {
-            let session = own_session(handle);
+            let session = new_session().with_handle(handle);
             let (reader, _) =
                 counting_reader(&session, buffer![1i32, 2, 3, 4, 5], test_file_stats(0, 100))
                     .await?;
@@ -839,7 +927,7 @@ mod tests {
     #[test]
     fn a_cached_kept_file_rejects_a_wrong_length_child_mask() -> VortexResult<()> {
         block_on(|handle| async {
-            let session = own_session(handle);
+            let session = new_session().with_handle(handle);
             let (reader, child) =
                 counting_reader(&session, buffer![1i32, 2, 3, 4, 5], test_file_stats(0, 100))
                     .await?;
@@ -859,15 +947,32 @@ mod tests {
         })
     }
 
+    /// A failing rewrite exercises proof errors without depending on which casts can be pruned.
+    #[derive(Debug)]
+    struct FailedCastProof;
+
+    impl StatsRewriteRule for FailedCastProof {
+        fn scalar_fn_id(&self) -> ScalarFnId {
+            Compare.id()
+        }
+
+        fn falsify(
+            &self,
+            expr: &BoundExpression,
+            _session: &VortexSession,
+        ) -> VortexResult<Option<BoundExpression>> {
+            if expr.child(0).dtype() == &DType::Primitive(PType::U8, Nullability::NonNullable) {
+                vortex_bail!("injected failure deriving a u8 comparison proof");
+            }
+            Ok(None)
+        }
+    }
+
     #[test]
     fn a_failed_static_proof_is_not_cached_and_fails_the_scan() -> VortexResult<()> {
-        use vortex_array::expr::cast;
-        use vortex_array::stream::ArrayStreamExt as _;
-        use vortex_layout::scan::scan_builder::ScanBuilder;
-
         block_on(|handle| async {
-            let session = own_session(handle);
-            // The statistics overflow u8, while all five rows can be cast.
+            let session = new_session().with_handle(handle);
+            session.stats().register_rewrite(FailedCastProof);
             let (reader, child) = counting_reader(
                 &session,
                 buffer![1i32, 2, 3, 4, 5],
@@ -883,12 +988,14 @@ mod tests {
                 lit(2u8),
             )
             .bind(reader.dtype())?;
-            let key = ExactBoundExpr(expr.clone());
 
             for (proof_attempts, expected) in [(1, None), (2, Some(None))] {
                 let mask = reader.pruning_evaluation(&(0..5), &expr, Mask::new_true(5))?;
                 assert_eq!(
-                    reader.prune_cache.get(&key).map(|proof| proof.latest),
+                    reader
+                        .prune_cache
+                        .get_cloned(&expr)
+                        .map(|proof| proof.latest),
                     expected,
                     "the request must leave proof evaluation to the future"
                 );
@@ -896,14 +1003,18 @@ mod tests {
                     child.row_count_calls.load(Ordering::SeqCst),
                     proof_attempts - 1
                 );
-                let err = mask.await.expect_err("the file statistics cannot be cast");
+                let err = mask.await.expect_err("the rewrite must fail");
                 assert_eq!(child.row_count_calls.load(Ordering::SeqCst), proof_attempts);
                 assert!(
-                    err.to_string().contains("Cannot cast i32 to u8"),
+                    err.to_string()
+                        .contains("injected failure deriving a u8 comparison proof"),
                     "unexpected error: {err}"
                 );
                 assert_eq!(
-                    reader.prune_cache.get(&key).map(|proof| proof.latest),
+                    reader
+                        .prune_cache
+                        .get_cloned(&expr)
+                        .map(|proof| proof.latest),
                     Some(None)
                 );
             }
@@ -916,7 +1027,8 @@ mod tests {
                 .await;
             let err = scan.expect_err("the scan must report the proof error");
             assert!(
-                err.to_string().contains("Cannot cast i32 to u8"),
+                err.to_string()
+                    .contains("injected failure deriving a u8 comparison proof"),
                 "unexpected error: {err}"
             );
 
@@ -944,6 +1056,81 @@ mod tests {
                 err.to_string().contains("child pruning failed"),
                 "unexpected error: {err}"
             );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn satisfied_predicate_skips_segment_reads() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let ctx = ArrayContext::empty();
+            let segments = Arc::new(TestSegments::default());
+            let (ptr, eof) = SequenceId::root().split();
+            let struct_array = StructArray::from_fields(
+                [("col", buffer![1i32, 2, 3, 4, 5].into_array())].as_slice(),
+            )?;
+            let strategy = TableStrategy::new(
+                Arc::new(FlatLayoutStrategy::default()),
+                Arc::new(FlatLayoutStrategy::default()),
+            );
+            let layout = strategy
+                .write_stream(
+                    ctx.into(),
+                    Arc::<TestSegments>::clone(&segments),
+                    struct_array.into_array().to_array_stream().sequenced(ptr),
+                    eof,
+                    &session,
+                )
+                .await?;
+
+            let counted = Arc::new(CountingSegments(segments, AtomicUsize::new(0)));
+            let child = layout.new_reader(
+                "".into(),
+                Arc::clone(&counted) as Arc<dyn SegmentSource>,
+                &session,
+                &Default::default(),
+            )?;
+
+            let stats = AggregateStats::new(vec![
+                AggregateStat::from_value(
+                    Min.bind(NumericalAggregateOpts::skip_nans()),
+                    Precision::exact(Scalar::from(1i32)),
+                ),
+                AggregateStat::from_value(
+                    Max.bind(NumericalAggregateOpts::skip_nans()),
+                    Precision::exact(Scalar::from(5i32)),
+                ),
+                AggregateStat::from_value(
+                    NullCount.bind(EmptyOptions),
+                    Precision::exact(Scalar::from(0u64)),
+                ),
+            ]);
+            let file_stats = FileStatistics::new(
+                Arc::from([stats]),
+                Arc::from([DType::Primitive(PType::I32, Nullability::NonNullable)]),
+                Arc::from([FieldPath::from_name("col")]),
+            );
+            let reader = FileStatsLayoutReader::new(child, file_stats, session);
+
+            // `col > 0` is satisfied by min=1 and null_count=0, so filter evaluation returns the
+            // input mask without reading any segments.
+            let satisfied = gt(get_item("col", root()), lit(0i32)).bind(reader.dtype())?;
+            let selected = Mask::from_iter([true, false, true, false, true]);
+            let result = reader
+                .filter_evaluation(&(0..5), &satisfied, MaskFuture::ready(selected.clone()))?
+                .await?;
+            assert_eq!(result, selected);
+            assert_eq!(counted.1.load(Ordering::Relaxed), 0);
+
+            // `col > 2` is not satisfied by file stats, so evaluation falls through to the child.
+            let partial = gt(get_item("col", root()), lit(2i32)).bind(reader.dtype())?;
+            let result = reader
+                .filter_evaluation(&(0..5), &partial, MaskFuture::new_true(5))?
+                .await?;
+            assert_eq!(result, Mask::from_iter([false, false, true, true, true]));
+            assert!(counted.1.load(Ordering::Relaxed) > 0);
+
             Ok(())
         })
     }

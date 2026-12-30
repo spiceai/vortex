@@ -72,12 +72,6 @@ impl Default for vx_data_source_options {
     }
 }
 
-#[cfg(vortex_asan)]
-unsafe extern "C" {
-    pub fn __lsan_disable();
-    pub fn __lsan_enable();
-}
-
 /// Parse `glob` as an object-store URL. A parse failure, a `file` scheme, or a
 /// single-character scheme (a Windows drive path) is a local path.
 fn object_store_url(glob: &str) -> Option<Url> {
@@ -126,19 +120,7 @@ unsafe fn data_source_new(
         };
     }
 
-    let data_source = RUNTIME.block_on(async {
-        // TODO(myrrc): see https://github.com/vortex-data/vortex/issues/7324
-        #[cfg(vortex_asan)]
-        unsafe {
-            __lsan_disable();
-        }
-        let data_source = data_source.build().await;
-        #[cfg(vortex_asan)]
-        unsafe {
-            __lsan_enable();
-        }
-        data_source
-    })?;
+    let data_source = RUNTIME.block_on(data_source.build())?;
     Ok(vx_data_source::new(data_source))
 }
 
@@ -148,7 +130,7 @@ unsafe fn data_source_new(
 ///
 /// On error, returns NULL and sets "err".
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_data_source_new(
+pub unsafe extern "C" fn vx_data_source_new(
     session: *const vx_session,
     options: *const vx_data_source_options,
     err: *mut *mut vx_error,
@@ -166,17 +148,15 @@ pub unsafe extern "C-unwind" fn vx_data_source_new(
 ///
 /// On error, returns NULL and sets "err".
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_data_source_new_buffer(
+pub unsafe extern "C" fn vx_data_source_new_buffer(
     session: *const vx_session,
     buffer: *const c_void,
     buffer_len: usize,
     err: *mut *mut vx_error,
 ) -> *const vx_data_source {
     try_or(err, ptr::null(), || {
-        vortex_ensure!(!session.is_null());
-        vortex_ensure!(!buffer.is_null());
-
-        let session = vx_session::as_ref(session);
+        vortex_ensure!(!buffer.is_null(), "null buffer");
+        let session = vx_session::try_as_ref(session)?;
         let bytes: &'static [u8] =
             unsafe { slice::from_raw_parts(buffer.cast::<u8>(), buffer_len) };
         let buffer = ByteBuffer::from(Bytes::from_static(bytes));
@@ -194,26 +174,37 @@ pub unsafe extern "C-unwind" fn vx_data_source_new_buffer(
 
 /// Increase reference count on vx_data_source
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_data_source_clone(
-    ptr: *const vx_data_source,
-) -> *const vx_data_source {
-    vx_data_source::new(vx_data_source::as_ref(ptr).clone())
+pub unsafe extern "C" fn vx_data_source_clone(ptr: *const vx_data_source) -> *const vx_data_source {
+    let Ok(ds) = vx_data_source::try_as_ref(ptr) else {
+        return ptr::null();
+    };
+    vx_data_source::new(ds.clone())
 }
 
 /// Return data source's dtype
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_data_source_dtype(ds: *const vx_data_source) -> *const vx_dtype {
-    vx_dtype::new(vx_data_source::as_ref(ds).dtype().clone())
+pub unsafe extern "C" fn vx_data_source_dtype(ds: *const vx_data_source) -> *const vx_dtype {
+    let Ok(ds) = vx_data_source::try_as_ref(ds) else {
+        return ptr::null();
+    };
+    vx_dtype::new(ds.dtype().clone())
 }
 
 /// Write data source's row count estimate into "row_count".
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_data_source_get_row_count(
+pub unsafe extern "C" fn vx_data_source_get_row_count(
     ds: *const vx_data_source,
     row_count: *mut vx_estimate,
 ) {
+    if row_count.is_null() {
+        return;
+    }
     let rc = unsafe { &mut *row_count };
-    match vx_data_source::as_ref(ds).row_count() {
+    let Ok(ds) = vx_data_source::try_as_ref(ds) else {
+        rc.r#type = vx_estimate_type::VX_ESTIMATE_UNKNOWN;
+        return;
+    };
+    match ds.row_count() {
         Exact(rows) => {
             rc.r#type = vx_estimate_type::VX_ESTIMATE_EXACT;
             rc.estimate = rows;

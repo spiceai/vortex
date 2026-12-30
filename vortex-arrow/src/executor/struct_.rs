@@ -22,12 +22,13 @@ use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldNames;
 use vortex_array::matcher::Matcher;
-use vortex_array::scalar_fn::fns::pack::Pack;
+use vortex_array::scalar_fn::builtin::pack::Pack;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
 
-use crate::ArrowExporter;
+use crate::ArrowExportOptions;
+use crate::ExecuteArrowExt;
 use crate::executor::infer_nearest_arrow_field;
 use crate::executor::validity::to_arrow_null_buffer;
 use crate::session::ArrowSessionExt;
@@ -51,7 +52,7 @@ impl Matcher for ArrowStructExportable {
 pub(super) fn to_arrow_struct(
     array: ArrayRef,
     target_fields: Option<&Fields>,
-    exporter: &ArrowExporter<'_>,
+    options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
     let len = array.len();
@@ -83,7 +84,7 @@ pub(super) fn to_arrow_struct(
                 &fields,
                 validity,
                 len,
-                exporter,
+                options,
                 ctx,
             );
         }
@@ -102,7 +103,7 @@ pub(super) fn to_arrow_struct(
             &array.children(),
             None, // Pack is never null,
             len,
-            exporter,
+            options,
             ctx,
         );
     }
@@ -131,7 +132,7 @@ pub(super) fn to_arrow_struct(
         &fields,
         validity,
         len,
-        exporter,
+        options,
         ctx,
     )
 }
@@ -141,7 +142,7 @@ fn create_from_fields(
     vortex_fields: &[ArrayRef],
     null_buffer: Option<NullBuffer>,
     len: usize,
-    exporter: &ArrowExporter<'_>,
+    options: &ArrowExportOptions,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<ArrowArrayRef> {
     match fields {
@@ -156,8 +157,11 @@ fn create_from_fields(
             for (field, vx_field) in fields.iter().zip_eq(vortex_fields.iter()) {
                 // Route through the session with the full Field (not just data_type) so any
                 // ARROW:extension:name metadata reaches the export-plugin dispatcher.
-                let arrow_field =
-                    exporter.execute_arrow(vx_field.clone(), Some(field.as_ref()), ctx)?;
+                let arrow_field = vx_field.clone().execute_arrow_with_options(
+                    Some(field.as_ref()),
+                    options,
+                    ctx,
+                )?;
                 vortex_ensure!(
                     field.is_nullable() || arrow_field.null_count() == 0,
                     "Cannot convert field '{}' to non-nullable Arrow field because it contains nulls",
@@ -166,55 +170,47 @@ fn create_from_fields(
                 arrow_arrays.push(arrow_field);
             }
 
-            Ok(Arc::new(unsafe {
-                ArrowStructArray::new_unchecked_with_length(
-                    fields.clone(),
-                    arrow_arrays,
-                    null_buffer,
-                    len,
-                )
-            }))
+            Ok(Arc::new(ArrowStructArray::try_new_with_length(
+                fields.clone(),
+                arrow_arrays,
+                null_buffer,
+                len,
+            )?))
         }
         Err(names) => {
-            // No target fields specified - use preferred types for each child. The inferred field
-            // is what carries any `ARROW:extension:name` metadata, which the executed array's bare
-            // `DataType` cannot, so build the child fields from it rather than from the array.
             let mut arrow_arrays = Vec::with_capacity(vortex_fields.len());
             let mut arrow_fields = Vec::with_capacity(vortex_fields.len());
             for (name, vx_field) in names.iter().zip_eq(vortex_fields.iter()) {
                 let inferred = infer_nearest_arrow_field(vx_field, name.as_ref(), ctx)?;
 
-                // A child with an Arrow extension name exports to its inferred field. With `None`,
-                // the export would fail for a type without an Arrow plugin, because an export
-                // without a target has no field to hold its extension metadata. Other children keep
-                // `None`, so that their Arrow type still follows their encoding.
-                let target = inferred
-                    .extension_type_name()
-                    .is_some()
-                    .then_some(&inferred);
-                let arrow_array = exporter.execute_arrow(vx_field.clone(), target, ctx)?;
-                // The executed array is authoritative for the physical type; only the metadata is
-                // taken from the inferred field.
+                // Pass the inferred field when the child needs extension metadata or ordering.
+                // Other children infer their Arrow type from their encoding.
+                let is_ordered = inferred.dict_is_ordered() == Some(true);
+                let target =
+                    (inferred.extension_type_name().is_some() || is_ordered).then_some(&inferred);
+                let arrow_array = vx_field
+                    .clone()
+                    .execute_arrow_with_options(target, options, ctx)?;
+                // Only the Field carries extension metadata and dictionary ordering.
                 arrow_fields.push(Arc::new(
                     Field::new(
                         name.as_ref(),
                         arrow_array.data_type().clone(),
                         vx_field.dtype().is_nullable(),
                     )
-                    .with_metadata(inferred.metadata().clone()),
+                    .with_metadata(inferred.metadata().clone())
+                    .with_dict_is_ordered(is_ordered),
                 ));
                 arrow_arrays.push(arrow_array);
             }
             let arrow_fields = Fields::from(arrow_fields);
 
-            Ok(Arc::new(unsafe {
-                ArrowStructArray::new_unchecked_with_length(
-                    arrow_fields,
-                    arrow_arrays,
-                    null_buffer,
-                    len,
-                )
-            }))
+            Ok(Arc::new(ArrowStructArray::try_new_with_length(
+                arrow_fields,
+                arrow_arrays,
+                null_buffer,
+                len,
+            )?))
         }
     }
 }
@@ -243,13 +239,13 @@ mod tests {
     use vortex_array::arrays::StructArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::FieldNames;
-    use vortex_array::scalar_fn::fns::mask::Mask;
+    use vortex_array::scalar_fn::builtin::mask::Mask;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexResult;
     use vortex_session::VortexSession;
 
-    use crate::ArrowArrayExecutor;
+    use crate::ExecuteArrowExt;
     use crate::convert::from_arrow_dyn;
     use crate::dtype::to_data_type_naive;
 
@@ -272,7 +268,7 @@ mod tests {
 
         let actual = struct_a
             .into_array()
-            .execute_arrow(Some(&arrow_dt), &mut ctx)?;
+            .execute_arrow(Some(&Field::new("", arrow_dt, true)), &mut ctx)?;
         let expected = ArrowStructArray::new(
             vec![Field::new("xs", DataType::Int64, false)].into(),
             vec![Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4]))],
@@ -300,7 +296,7 @@ mod tests {
 
         let error = struct_a
             .into_array()
-            .execute_arrow(Some(&arrow_dt), &mut ctx)
+            .execute_arrow(Some(&Field::new("", arrow_dt, true)), &mut ctx)
             .unwrap_err();
         assert!(
             error
@@ -330,7 +326,7 @@ mod tests {
 
         let err = struct_a
             .into_array()
-            .execute_arrow(Some(&arrow_dt), &mut ctx)
+            .execute_arrow(Some(&Field::new("", arrow_dt, true)), &mut ctx)
             .err()
             .unwrap();
         assert!(
@@ -377,7 +373,7 @@ mod tests {
         assert_eq!(
             &array
                 .into_array()
-                .execute_arrow(Some(&arrow_dtype), &mut ctx)?,
+                .execute_arrow(Some(&Field::new("", arrow_dtype, true)), &mut ctx)?,
             &arrow_array
         );
         Ok(())

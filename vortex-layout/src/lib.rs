@@ -16,6 +16,7 @@
 //! split strategy, and task concurrency settings, then produces array streams or iterators.
 pub mod arrays;
 pub mod layouts;
+pub mod lowering;
 pub mod plan;
 
 pub use children::*;
@@ -25,19 +26,15 @@ pub use reader::*;
 pub use reader_context::*;
 pub use serde::*;
 pub use strategy::*;
-use vortex_array::VTable as ArrayVTable;
-use vortex_array::arrays::Dict;
-use vortex_array::optimizer::kernels::ArrayKernelsExt;
 use vortex_session::VortexSession;
 use vortex_session::registry::Interner;
 pub use vtable::*;
-
-use crate::arrays::shared::Shared;
-use crate::arrays::shared::SharedDictTakeKernel;
 pub mod aliases;
+pub use vortex_scan::analysis;
 mod children;
 pub mod display;
 mod encoding;
+pub mod expr_cache;
 pub mod flatbuffers;
 mod layout;
 pub mod partition;
@@ -55,10 +52,8 @@ mod vtable;
 
 pub type LayoutContext = Interner;
 
-/// Register `vortex-layout`'s session-scoped execute-parent kernels.
+/// Register shared array execution and layout scalar functions with the session.
 pub fn initialize(session: &VortexSession) {
-    let kernels = session.kernels();
-    if !kernels.has_execute_parent(Dict.id(), Shared.id()) {
-        kernels.register_execute_parent_kernel(Dict.id(), Shared, SharedDictTakeKernel);
-    }
+    arrays::shared::initialize(session);
+    layouts::zoned::aggregates::bloom_filter::initialize(session);
 }

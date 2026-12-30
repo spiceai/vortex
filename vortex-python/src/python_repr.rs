@@ -67,6 +67,11 @@ impl Display for DTypePythonRepr<'_> {
             }
             DType::Utf8(n) => write!(f, "utf8(nullable={})", n.python_repr()),
             DType::Binary(n) => write!(f, "binary(nullable={})", n.python_repr()),
+            DType::FixedSizeBinary(byte_width, nullability) => write!(
+                f,
+                "fixed_size_binary({byte_width}, nullable={})",
+                nullability.python_repr()
+            ),
             DType::List(edt, n) => write!(
                 f,
                 "list({}, nullable={})",
@@ -80,6 +85,8 @@ impl Display for DTypePythonRepr<'_> {
                 size,
                 n.python_repr()
             ),
+            // Python has no constructors for these dtypes, but they can be nested in a dtype
+            // that Python can hold, such as the schema of a file. Write the Rust form for them.
             DType::Map(..) | DType::Union(..) => write!(f, "{dtype}"),
             DType::Struct(st, n) => write!(
                 f,
@@ -139,5 +146,26 @@ impl Display for ExtIdPythonRepr<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let ExtIdPythonRepr(ext_id) = self;
         write!(f, "\"{}\"", ext_id.as_ref().escape_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex::dtype::DType;
+    use vortex::dtype::Nullability;
+
+    use crate::python_repr::PythonRepr;
+
+    #[test]
+    fn nested_fixed_size_binary_repr() {
+        let dtype = DType::struct_(
+            [("a", DType::FixedSizeBinary(16, Nullability::Nullable))],
+            Nullability::NonNullable,
+        );
+
+        assert_eq!(
+            dtype.python_repr().to_string(),
+            "struct({\"a\": fixed_size_binary(16, nullable=True)}, nullable=False)"
+        );
     }
 }

@@ -21,7 +21,6 @@ use vortex_layout::segments::SegmentCache;
 use vortex_layout::segments::SegmentCacheSourceAdapter;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::segments::SegmentSource;
-use vortex_layout::segments::SharedSegmentSource;
 use vortex_layout::segments::WaitMarkedSegmentSource;
 use vortex_layout::session::LayoutSessionExt;
 use vortex_metrics::DefaultMetricsRegistry;
@@ -120,7 +119,7 @@ impl VortexOpenOptions {
     }
 
     /// Cache the file's [`LayoutReader`](vortex_layout::LayoutReader) and V2
-    /// [`ScanCache`](vortex_layout::scan::v2::ScanCache) between scans.
+    /// [`ScanCache`](vortex_scan::prepare::ScanCache) between scans.
     ///
     /// This avoids rebuilding the reader tree or lowered scan plan, and re-reading dictionary
     /// values, for repeated scans of the same [`VortexFile`], at the cost of keeping that state
@@ -205,6 +204,12 @@ impl VortexOpenOptions {
         self
     }
 
+    /// Whether opening the file loads its user-defined metadata segments.
+    #[cfg(feature = "multi")]
+    pub(crate) fn includes_metadata(&self) -> bool {
+        self.include_metadata
+    }
+
     /// Configure a custom [`MetricsRegistry`] implementation.
     pub fn with_metrics_registry(mut self, metrics: Arc<dyn MetricsRegistry>) -> Self {
         self.metrics_registry = Some(metrics);
@@ -263,10 +268,8 @@ impl VortexOpenOptions {
         };
         footer.validate_file_size(buffer.len() as u64)?;
 
-        let segment_source: Arc<dyn SegmentSource> = Arc::new(BufferSegmentSource::new(
-            buffer,
-            footer.segment_specs_with_metadata(),
-        ));
+        let segment_source: Arc<dyn SegmentSource> =
+            Arc::new(BufferSegmentSource::new(buffer, footer.segment_locations()));
         let metadata = if include_metadata {
             block_on(resolve_metadata(&footer, Arc::clone(&segment_source)))?
         } else {
@@ -331,12 +334,12 @@ impl VortexOpenOptions {
         let metrics = RequestMetrics::new(metrics_registry.as_ref(), self.labels);
 
         // Create a segment source backed by the VortexRead implementation.
-        let segment_source = Arc::new(SharedSegmentSource::new(FileSegmentSource::open(
-            footer.segment_specs_with_metadata(),
+        let segment_source = Arc::new(FileSegmentSource::open(
+            footer.segment_locations(),
             reader,
             self.session.handle(),
             metrics,
-        )));
+        ));
 
         // Wrap up the segment source to first resolve segments from the initial read cache.
         // The outermost source, so each request pending on a cache fill or a shared read counts
@@ -523,6 +526,16 @@ mod tests {
     use allocator_api2::alloc::Allocator;
     use allocator_api2::alloc::Global;
     use futures::future::BoxFuture;
+    #[cfg(feature = "object_store")]
+    use object_store::ObjectStore;
+    #[cfg(feature = "object_store")]
+    use object_store::ObjectStoreExt;
+    #[cfg(feature = "object_store")]
+    use object_store::PutPayload;
+    #[cfg(feature = "object_store")]
+    use object_store::memory::InMemory;
+    #[cfg(feature = "object_store")]
+    use object_store::path::Path as ObjectPath;
     use parking_lot::Mutex;
     use vortex_array::IntoArray;
     use vortex_array::buffer::BufferHandle;
@@ -533,7 +546,17 @@ mod tests {
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
     use vortex_error::vortex_bail;
+    #[cfg(feature = "object_store")]
+    use vortex_io::object_store::ObjectStoreReadAt;
+    #[cfg(feature = "object_store")]
+    use vortex_io::runtime::tokio::TokioRuntime;
+    #[cfg(feature = "object_store")]
+    use vortex_io::segments::SegmentLocation;
     use vortex_io::session::RuntimeSession;
+    #[cfg(feature = "object_store")]
+    use vortex_layout::segments::MokaSegmentCache;
+    #[cfg(feature = "object_store")]
+    use vortex_layout::segments::SegmentEviction;
     use vortex_layout::session::LayoutSession;
     use vortex_session::registry::Id;
     use vortex_session::registry::ReadContext;
@@ -910,6 +933,71 @@ mod tests {
             .with_footer(cached_footer)
             .open_buffer(file_bytes)?;
 
+        Ok(())
+    }
+
+    #[cfg(feature = "object_store")]
+    #[tokio::test]
+    async fn coalesced_object_store_segments_cache_zero_copy() -> VortexResult<()> {
+        let data: Vec<u8> = (0..128 * 1024usize)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let store = Arc::new(InMemory::new()) as Arc<dyn ObjectStore>;
+        let path = ObjectPath::from("coalesced.vortex");
+        store
+            .put(
+                &path,
+                PutPayload::from_bytes(bytes::Bytes::from(data.clone())),
+            )
+            .await?;
+
+        let reader = Arc::new(ObjectStoreReadAt::new(store, path, TokioRuntime::current()));
+        let locations: Arc<[SegmentLocation]> = Arc::from([
+            SegmentLocation {
+                offset: 64,
+                length: 256,
+                alignment: Alignment::new(64),
+            },
+            SegmentLocation {
+                offset: 64 * 1024,
+                length: 512,
+                alignment: Alignment::new(64),
+            },
+        ]);
+        let metrics = DefaultMetricsRegistry::default();
+        let req_metrics = RequestMetrics::new(&metrics, vec![]);
+        let file_source = Arc::new(FileSegmentSource::open(
+            locations,
+            reader,
+            TokioRuntime::current(),
+            req_metrics.clone(),
+        ));
+        let cache = MokaSegmentCache::new(1 << 20, SegmentEviction::Lru).for_file("file");
+        let source = SegmentCacheSourceAdapter::new(Arc::new(cache.clone()), file_source);
+
+        let fut0 = source.request(SegmentId::from(0));
+        let fut1 = source.request(SegmentId::from(1));
+        let (buf0, buf1) = futures::future::try_join(fut0, fut1).await?;
+        let buf0 = buf0.unwrap_host();
+        let buf1 = buf1.unwrap_host();
+
+        assert_eq!(req_metrics.coalesced_requests.value(), 1);
+        assert_eq!(buf0.as_slice(), &data[64..64 + 256]);
+        assert_eq!(buf1.as_slice(), &data[64 * 1024..64 * 1024 + 512]);
+
+        let cached0 = cache
+            .get(SegmentId::from(0))
+            .await?
+            .vortex_expect("segment 0 cached");
+        let cached1 = cache
+            .get(SegmentId::from(1))
+            .await?
+            .vortex_expect("segment 1 cached");
+        assert_eq!(cached0.as_ptr(), buf0.as_ptr());
+        assert_eq!(cached1.as_ptr(), buf1.as_ptr());
+        let default_align = Alignment::DEFAULT_ALIGNMENT.as_usize();
+        assert!(cached0.backing_capacity() <= cached0.len() + default_align);
+        assert!(cached1.backing_capacity() <= cached1.len() + default_align);
         Ok(())
     }
 }

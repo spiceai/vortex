@@ -8,14 +8,18 @@ use vortex_error::VortexResult;
 use vortex_session::VortexSession;
 
 use super::DictArray;
+use super::execute::take_canonical;
+use crate::CanonicalView;
 use crate::IntoArray;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::FixedSizeListArray;
 use crate::arrays::ListArray;
+use crate::arrays::PiecewiseSequenceArray;
 use crate::arrays::PrimitiveArray;
 use crate::arrays::VarBinArray;
+use crate::arrays::VarBinViewArray;
 use crate::assert_arrays_eq;
 use crate::builders::builder_with_capacity_in;
 use crate::dtype::DType;
@@ -25,6 +29,48 @@ use crate::scalar::Scalar;
 use crate::validity::Validity;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(VortexSession::empty);
+
+#[test]
+fn repeated_dictionary_codes_cross_blocks_and_skip_empty_runs() -> VortexResult<()> {
+    let codes = PiecewiseSequenceArray::try_new(
+        buffer![u64::MAX, 0, 1, u64::MAX].into_array(),
+        buffer![0u64, 1025, 1047, 0].into_array(),
+        ConstantArray::new(0u64, 4).into_array(),
+        2072,
+    )?;
+    let table = buffer![5u32, 9].into_array();
+    let dict = DictArray::try_new(codes.into_array(), table)?.into_array();
+    let mut ctx = SESSION.create_execution_ctx();
+    let actual = dict.execute::<PrimitiveArray>(&mut ctx)?;
+    let expected = PrimitiveArray::from_iter(
+        std::iter::repeat_n(5u32, 1025).chain(std::iter::repeat_n(9u32, 1047)),
+    );
+    assert_arrays_eq!(actual, expected, &mut ctx);
+    Ok(())
+}
+
+#[test]
+fn repeated_dictionary_codes_check_declared_length() -> VortexResult<()> {
+    for (declared_len, expected_msg) in [
+        (2, "exceed its declared length"),
+        (4, "end before its declared length"),
+    ] {
+        let codes = PiecewiseSequenceArray::try_new(
+            buffer![0u64].into_array(),
+            buffer![3u64].into_array(),
+            ConstantArray::new(0u64, 1).into_array(),
+            declared_len,
+        )?;
+        let dict = DictArray::try_new(codes.into_array(), buffer![99u32].into_array())?;
+        let mut ctx = SESSION.create_execution_ctx();
+        let err = dict
+            .into_array()
+            .execute::<PrimitiveArray>(&mut ctx)
+            .unwrap_err();
+        assert!(err.to_string().contains(expected_msg), "{err}");
+    }
+    Ok(())
+}
 
 #[test]
 fn test_scalar_at_null_code() {
@@ -181,4 +227,21 @@ fn canonicalize_constant_null_code() -> VortexResult<()> {
         &mut ctx
     );
     Ok(())
+}
+
+#[test]
+fn take_canonical_varbinview_propagates_err() {
+    let mut ctx = SESSION.create_execution_ctx();
+    let values = VarBinViewArray::from_iter(
+        ["alpha", "beta"].map(Some),
+        DType::Utf8(Nullability::NonNullable),
+    );
+    let err = take_canonical(
+        CanonicalView::VarBinView(values.as_view()),
+        PrimitiveArray::from_iter([0.0f32]).as_view(),
+        false,
+        &mut ctx,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("Invalid indices dtype"), "{err}");
 }

@@ -24,8 +24,11 @@ pub const MAX_CASCADE: usize = 3;
 /// chain) so the compressor can enforce exclusion rules and prevent cycles.
 #[derive(Debug, Clone)]
 pub struct CompressorContext {
-    /// Whether we're compressing a sample (for ratio estimation).
+    /// Whether the array being compressed is a subsample of the array the estimate is for.
     is_sample: bool,
+
+    /// Whether we're compressing only to measure a ratio, with the output discarded.
+    is_trial: bool,
 
     /// Remaining cascade depth allowed.
     allowed_cascading: usize,
@@ -57,6 +60,7 @@ impl CompressorContext {
     pub(crate) fn new() -> Self {
         Self {
             is_sample: false,
+            is_trial: false,
             allowed_cascading: MAX_CASCADE,
             merged_stats_options: GenerateStatsOptions::default(),
             cascade_history: Vec::new(),
@@ -67,9 +71,21 @@ impl CompressorContext {
 }
 
 impl CompressorContext {
-    /// Whether this context is for sample compression (ratio estimation).
+    /// Whether the array being compressed is a subsample of the array the estimate is for.
+    ///
+    /// Schemes check this before drawing conclusions that hold only for a whole array, such as
+    /// that it is constant or a sequence.
     pub fn is_sample(&self) -> bool {
         self.is_sample
+    }
+
+    /// Whether this compression only measures a ratio and its output is discarded.
+    ///
+    /// This holds for every subsample, and also for a whole array that is compressed to score a
+    /// candidate whose output is not kept. Schemes check this to skip work that only pays off in
+    /// the output that is kept, such as trying a candidate that itself runs nested trials.
+    pub fn is_trial(&self) -> bool {
+        self.is_trial
     }
 
     /// Returns the merged stats generation options for this compression site.
@@ -121,20 +137,10 @@ impl CompressorContext {
     /// The plan to record into or replay from, outside of sampling: a decision made while
     /// estimating a scheme on a sample is not the decision for the array itself.
     pub(crate) fn plan(&self) -> Option<&PlanState> {
-        if self.is_sample {
+        if self.is_trial {
             return None;
         }
         self.plan.as_deref()
-    }
-
-    /// Returns a context marked as sample compression.
-    ///
-    /// A sample's decisions are not the array's, so a sample neither records into nor replays
-    /// from a stateful compressor's decision tree.
-    pub(crate) fn with_sampling(mut self) -> Self {
-        self.is_sample = true;
-        self.node = None;
-        self
     }
 
     /// Returns a context that records into, and replays from, `node`.
@@ -145,7 +151,7 @@ impl CompressorContext {
 
     /// The decision-tree node of this position, outside of sampling.
     pub(crate) fn node(&self) -> Option<&Arc<NodeRecorder>> {
-        if self.is_sample {
+        if self.is_trial {
             return None;
         }
         self.node.as_ref()
@@ -154,7 +160,34 @@ impl CompressorContext {
     /// A fresh root context for the `index`-th structural child (a struct field, list elements,
     /// extension storage) of this position, keeping this position's decision-tree branch.
     pub(crate) fn structural_child(&self, index: usize) -> Self {
-        Self::new().with_node(self.node().map(|node| node.child(ROOT_SCHEME_ID, index)))
+        self.fresh_root()
+            .with_node(self.node().map(|node| node.child(ROOT_SCHEME_ID, index)))
+    }
+
+    /// Returns a context marked as compressing a subsample, which is also a trial.
+    pub fn with_sampling(mut self) -> Self {
+        self.is_sample = true;
+        self.is_trial = true;
+        self.node = None;
+        self.plan = None;
+        self
+    }
+
+    /// Returns a context marked as a trial whose output is discarded.
+    pub fn with_trial(mut self) -> Self {
+        self.is_trial = true;
+        self.node = None;
+        self.plan = None;
+        self
+    }
+
+    /// Returns a fresh root context, preserving sampling and trial mode from `self`.
+    pub(crate) fn fresh_root(&self) -> Self {
+        Self {
+            is_sample: self.is_sample,
+            is_trial: self.is_trial,
+            ..Self::new()
+        }
     }
 
     /// Descends one level in the cascade, recording the current scheme and which child is
