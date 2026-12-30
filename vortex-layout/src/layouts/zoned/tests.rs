@@ -589,6 +589,18 @@ fn cast_stats_change_time_unit() -> VortexResult<()> {
 }
 
 #[test]
+fn cast_stats_finer_unit_keeps_the_overflowing_zone() -> VortexResult<()> {
+    let counts = PrimitiveArray::from_iter([-2i64, -1, 0, i64::MAX, 1, 2]);
+    let input = TemporalArray::new_timestamp(counts.into_array(), TimeUnit::Seconds, None);
+    for rounding in [TemporalRounding::Exact, TemporalRounding::TowardZero] {
+        let micros = change_time_unit(root(), TimeUnit::Microseconds, rounding);
+        let filter = gt(micros, timestamp(2_000_001, TimeUnit::Microseconds));
+        assert_only_middle_zone(input.clone(), filter)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn cast_stats_ext_storage() -> VortexResult<()> {
     let input = TemporalArray::new_date(
         PrimitiveArray::from_iter(-2i32..4).into_array(),
@@ -643,10 +655,10 @@ fn cast_stats_refuse_fallible_or_variable_conversions() -> VortexResult<()> {
     let ts =
         DType::Extension(Timestamp::new(TimeUnit::Milliseconds, Nullability::Nullable).erased());
     let variable = date_at_time(lit(date.clone()), root(), TimeUnit::Seconds).bind(&time)?;
-    let null =
-        date_at_time(root(), lit(Scalar::null(time)), TimeUnit::Seconds).bind(date.dtype())?;
+    let null = date_at_time(root(), lit(Scalar::null(time.clone())), TimeUnit::Seconds)
+        .bind(date.dtype())?;
     let finer =
-        change_time_unit(root(), TimeUnit::Nanoseconds, TemporalRounding::Floor).bind(&ts)?;
+        change_time_unit(root(), TimeUnit::Nanoseconds, TemporalRounding::Floor).bind(&time)?;
     let exact = change_time_unit(root(), TimeUnit::Seconds, TemporalRounding::Exact).bind(&ts)?;
     let millis =
         DType::Extension(Date::new(TimeUnit::Milliseconds, Nullability::Nullable).erased());
