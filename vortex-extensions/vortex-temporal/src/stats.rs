@@ -78,20 +78,10 @@ impl StatDerivation for TemporalStatDerivation {
             }
             Self::ChangeTimeUnit => {
                 let opts = expr.as_::<ChangeTimeUnit>();
-                if opts.unit < source.time_unit() {
-                    // A finer unit is exact for every rounding, but its count can overflow.
-                    let factor = source.time_unit().nanos_per_unit() / opts.unit.nanos_per_unit();
-                    match source {
-                        TemporalMetadata::Timestamp(..) => {
-                            Some((i64::MIN / factor, i64::MAX / factor))
-                        }
-                        _ => return None,
-                    }
-                } else if opts.rounding == TemporalRounding::Exact {
+                if opts.unit < source.time_unit() || opts.rounding == TemporalRounding::Exact {
                     return None;
-                } else {
-                    unit_limits(source, opts.unit, opts.rounding)
                 }
+                unit_limits(source, opts.unit, opts.rounding)
             }
             Self::ExtStorage => None,
         };
