@@ -88,17 +88,18 @@ come from commit subjects rather than from reading each diff, and some may be up
 cherry-picks rather than Spice patches. Anyone touching a row should confirm it and fill in
 its `Verify` command.
 
-## Known remaining exposure
+## Removal of the standalone `oneshot` crate
 
-The `oneshot` crate is still used elsewhere, and the same hazard applies anywhere a receiver
-is polled and then dropped while its sender completes:
+The dictionary writer uses `futures::channel::oneshot` as of
+[`6e5d5f3d4`](https://github.com/spiceai/vortex/commit/6e5d5f3d4760258ed4c6f2f06ce717c39c35f9b6).
+That upstream change removed the standalone `oneshot` dependency from `vortex-layout`
+and the workspace manifest. The file-read driver's tests use Tokio's channel through
+`vortex_io::runtime::oneshot`. The Vortex lockfile contains zero packages named `oneshot`,
+which resolves the remaining audit for that crate. [Spice.ai #12551](https://github.com/spiceai/spiceai/issues/12551)
 
-- `vortex-layout/src/layouts/dict/writer.rs` awaits `values_rx` inside a future handed to a
-  consumer, and the sender explicitly handles `"values receiver dropped"`, so the window
-  exists. Whether a consumer polls and then drops it is unproven — audit before assuming it
-  is safe.
-- `vortex-file/src/read/driver.rs` creates channels only inside `#[cfg(test)]`, and drops
-  those receivers without polling, so it is not exposed.
+The `cargo deny check bans` job rejects the standalone `oneshot` package as a direct or
+transitive dependency. The check inherits the existing `lance` benchmark exclusion in
+`deny.toml`.
 
 ## Unlanded work
 
