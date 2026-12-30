@@ -91,6 +91,18 @@ come from commit subjects rather than from reading each diff, and some may be up
 cherry-picks rather than Spice patches. Anyone touching a row should confirm it and fill in
 its `Verify` command.
 
+## Removal of the standalone `oneshot` crate
+
+Upstream 0.99.0 does not depend on the standalone `oneshot` crate: its one-shot channels are
+`futures::channel::oneshot` (the dictionary writer, the spawned-task handle and the
+single-threaded runtime among them) and, in a few places, `tokio::sync::oneshot`. The Vortex
+lockfile contains zero packages named `oneshot`, which closes the audit for that crate and is
+why rows 1, 2 and 3 are dropped. [Spice.ai #12551](https://github.com/spiceai/spiceai/issues/12551)
+
+The `cargo deny check bans` job rejects the standalone `oneshot` package as a direct or
+transitive dependency. The check inherits the existing `lance` benchmark exclusion in
+`deny.toml`.
+
 ## Upgrade checklist
 
 1. Carry this file forward first, then create **`spiceai-<new>-patches`** from the new
