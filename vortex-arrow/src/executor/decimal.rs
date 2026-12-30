@@ -462,8 +462,8 @@ mod tests {
     /// Dictionaries that the early widening skips export the same rows through their own kernels.
     #[rstest]
     #[case::large_dictionary(15, false, vec![Some(1u8), Some(0), Some(1)])]
-    #[case::canonical_i128(38, false, vec![Some(1u8), Some(0)].repeat(8))]
-    #[case::shared_with_nullable_codes(15, true, vec![Some(1u8), None].repeat(8))]
+    #[case::canonical_i128(38, false, [Some(1u8), Some(0)].repeat(8))]
+    #[case::shared_with_nullable_codes(15, true, [Some(1u8), None].repeat(8))]
     fn test_decimal128_dictionary_without_early_widening(
         #[case] precision: u8,
         #[case] shared: bool,
