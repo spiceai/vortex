@@ -14,6 +14,9 @@ use vortex_array::arrays::Decimal;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::DictArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::arrays::Widen;
+use vortex_array::arrays::WidenArray;
+use vortex_array::arrays::widen::WidenArraySlotsExt;
 use vortex_array::assert_arrays_eq;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::BigCast;
@@ -21,9 +24,12 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
 use vortex_array::dtype::DecimalType;
 use vortex_array::dtype::NativeDecimalType;
+use vortex_array::dtype::NativePType;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::i256;
 use vortex_array::match_each_decimal_value_type;
+use vortex_array::stats::Precision;
+use vortex_array::stats::Stat;
 use vortex_array::test_harness::trace::trace_op;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
@@ -233,13 +239,116 @@ fn test_assemble_validates_parts() {
 }
 
 #[rstest]
+#[case::i8(99i8, i8::MAX, 15)]
+#[case::i16(9999i16, i16::MAX, 15)]
+#[case::i32(999_999_999i32, i32::MAX, 15)]
+#[case::i64(999_999_999_999_999_999i64, i64::MAX, 38)]
+fn test_narrow_msp_reuses_buffer<T: NativePType + NativeDecimalType>(
+    #[case] value: T,
+    #[case] garbage: T,
+    #[case] precision: u8,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = DecimalDType::new(precision, 2);
+    let validity = Validity::from_iter([true, false]);
+    let stored = PrimitiveArray::new(buffer![value, garbage], validity);
+    let ptr = stored.buffer_handle().as_host().as_ptr();
+    let logical = DType::Primitive(PType::I64, stored.dtype().nullability());
+    let msp = WidenArray::from_stored_integer(stored.into_array(), logical)?;
+    let parts = DecimalByteParts::try_new(msp, dtype)?.into_array();
+    let decoded = parts.execute_until::<Widen>(&mut ctx)?;
+    assert!(decoded.is::<Widen>(), "got {}", decoded.encoding_id());
+    let child = decoded.as_::<Widen>().values().as_::<Decimal>();
+    assert_eq!(child.buffer_handle().as_host().as_ptr(), ptr);
+    assert_eq!(child.values_type(), T::DECIMAL_TYPE);
+    let canonical = decoded.execute::<DecimalArray>(&mut ctx)?;
+    assert_arrays_eq!(
+        canonical,
+        DecimalArray::from_option_iter([Some(value), None], dtype),
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[test]
+fn test_narrow_msp_precision_and_scale() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    // Precision 5 would require an i32 copy before a canonical consumer copied again to i64.
+    let dtype = DecimalDType::new(15, 2);
+    let msp = widen_msp(buffer![10_000i16].into_array(), dtype)?;
+    let decoded = assemble_decimal(&msp, &[], dtype, &mut ctx)?;
+    assert!(decoded.is::<Decimal>());
+    assert_arrays_eq!(
+        decoded,
+        DecimalArray::from_iter([10_000i64], dtype),
+        &mut ctx
+    );
+
+    for (value, scale, reuse) in [(2_000_000_000i32, 2, false), (1, 10, false), (1, 2, true)] {
+        let dtype = DecimalDType::new(15, scale);
+        let msp = widen_msp(buffer![value].into_array(), dtype)?;
+        let decoded = assemble_decimal(&msp, &[], dtype, &mut ctx)?;
+        assert_eq!(decoded.is::<Widen>(), reuse, "{value} at scale {scale}");
+        if !reuse {
+            assert!(decoded.is::<Decimal>());
+        }
+        assert_arrays_eq!(decoded, DecimalArray::from_iter([value], dtype), &mut ctx);
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::exact(Precision::Exact(-99i8), Precision::Exact(99i8))]
+#[case::inexact(Precision::Inexact(-99i8), Precision::Inexact(99i8))]
+fn test_narrow_msp_cached_bounds(
+    #[case] min: Precision<i8>,
+    #[case] max: Precision<i8>,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = DecimalDType::new(15, 2);
+    let stored = buffer![-99i8, 99].into_array();
+    stored.statistics().set(Stat::Min, min.map(Into::into));
+    stored.statistics().set(Stat::Max, max.map(Into::into));
+    let msp = widen_msp(stored, dtype)?;
+    let decoded = assemble_decimal(&msp, &[], dtype, &mut ctx)?;
+    assert!(decoded.is::<Widen>(), "got {}", decoded.encoding_id());
+    assert_arrays_eq!(
+        decoded,
+        DecimalArray::from_iter([-99i64, 99], dtype),
+        &mut ctx
+    );
+    Ok(())
+}
+
+#[rstest]
+fn test_narrow_msp_without_valid_values(#[values(0, 3)] len: usize) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = DecimalDType::new(15, 2);
+    let stored = PrimitiveArray::new(buffer![i32::MAX; len], Validity::AllInvalid);
+    let msp = widen_msp(stored.into_array(), dtype)?;
+    let decoded = assemble_decimal(&msp, &[], dtype, &mut ctx)?;
+    assert!(decoded.is::<Widen>(), "got {}", decoded.encoding_id());
+    assert_eq!(
+        decoded
+            .as_::<Widen>()
+            .values()
+            .as_::<Decimal>()
+            .values_type(),
+        DecimalType::I32
+    );
+    let expected = DecimalArray::new(buffer![0i64; len], dtype, Validity::AllInvalid, &mut ctx);
+    assert_arrays_eq!(decoded, expected, &mut ctx);
+    Ok(())
+}
+
+#[rstest]
 #[case::i8(2, PType::I8)]
 #[case::i16(4, PType::I16)]
 #[case::i32(9, PType::I32)]
 #[case::i64(18, PType::I64)]
 #[case::i128(38, PType::I64)]
 #[case::i256(76, PType::I64)]
-fn test_msp_assembly_is_canonical(
+fn test_msp_assembly_width(
     #[case] precision: u8,
     #[case] logical_ptype: PType,
     #[values(false, true)] narrow: bool,
@@ -260,7 +369,11 @@ fn test_msp_assembly_is_canonical(
         msp.into_array()
     };
     let decoded = assemble_decimal(&msp, &[], decimal_dtype, &mut ctx)?;
-    assert!(decoded.is::<Decimal>());
+    if child_ptype.byte_width() < decimal_dtype.canonical_values_type().byte_width() {
+        assert!(decoded.is::<Widen>());
+    } else {
+        assert!(decoded.is::<Decimal>());
+    }
     let decoded = decoded.execute::<DecimalArray>(&mut ctx)?;
     assert_eq!(decoded.values_type(), decimal_dtype.canonical_values_type());
     if child_ptype == logical_ptype && precision <= 18 {
@@ -313,7 +426,11 @@ fn test_decode_uses_widen_msp_child(
         decoded.execute::<DecimalArray>(&mut ctx)
     })?;
     let trace = traced.trace.to_string();
-    assert!(!trace.contains("execute encoding=vortex.widen"), "{trace}");
+    // Only the final decimal Widen may execute, never the integer MSP.
+    assert!(
+        !trace.contains("execute encoding=vortex.widen(i"),
+        "{trace}"
+    );
     assert_eq!(
         traced.output.values_type(),
         decimal_dtype.canonical_values_type()
