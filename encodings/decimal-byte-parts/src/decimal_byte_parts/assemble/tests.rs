@@ -297,6 +297,58 @@ fn test_narrow_msp_precision_and_scale() -> VortexResult<()> {
     Ok(())
 }
 
+/// A valid value outside the stored precision, on either side of zero, takes the canonical copy.
+#[rstest]
+#[case::negative(vec![-10_000], vec![true])]
+#[case::width_min(vec![i16::MIN], vec![true])]
+#[case::beside_a_null(vec![10_000, i16::MAX], vec![true, false])]
+#[case::beyond_first_scan_block([vec![0; 1024], vec![-10_000]].concat(), vec![true; 1025])]
+fn test_narrow_msp_value_outside_precision(
+    #[case] values: Vec<i16>,
+    #[case] valid: Vec<bool>,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = DecimalDType::new(15, 2);
+    let expected = DecimalArray::from_option_iter(
+        values
+            .iter()
+            .zip(&valid)
+            .map(|(&value, &valid)| valid.then_some(value)),
+        dtype,
+    );
+    let stored = PrimitiveArray::new(Buffer::from(values), Validity::from_iter(valid));
+    let msp = widen_msp(stored.into_array(), dtype)?;
+    let decoded = assemble_decimal(&msp, &[], dtype, &mut ctx)?;
+    assert!(decoded.is::<Decimal>(), "got {}", decoded.encoding_id());
+    assert_arrays_eq!(decoded, expected, &mut ctx);
+    Ok(())
+}
+
+/// Cached bounds decide without a scan, so bounds outside the precision take the canonical copy
+/// even when every value would fit.
+#[rstest]
+#[case::below(-100, 0)]
+#[case::above(0, 100)]
+#[case::reversed(1, -1)]
+fn test_narrow_msp_cached_bounds_outside_precision(
+    #[case] min: i8,
+    #[case] max: i8,
+) -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let dtype = DecimalDType::new(15, 2);
+    let stored = buffer![0i8].into_array();
+    stored
+        .statistics()
+        .set(Stat::Min, Precision::Inexact(min.into()));
+    stored
+        .statistics()
+        .set(Stat::Max, Precision::Inexact(max.into()));
+    let decoded = assemble_decimal(&widen_msp(stored, dtype)?, &[], dtype, &mut ctx)?;
+    assert!(decoded.is::<Decimal>(), "got {}", decoded.encoding_id());
+    assert_arrays_eq!(decoded, DecimalArray::from_iter([0i64], dtype), &mut ctx);
+    Ok(())
+}
+
 #[rstest]
 #[case::exact(Precision::Exact(-99i8), Precision::Exact(99i8))]
 #[case::inexact(Precision::Inexact(-99i8), Precision::Inexact(99i8))]

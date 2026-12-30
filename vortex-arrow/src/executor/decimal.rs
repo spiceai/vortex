@@ -459,6 +459,45 @@ mod tests {
         Ok(())
     }
 
+    /// Dictionaries that the early widening skips export the same rows through their own kernels.
+    #[rstest]
+    #[case::large_dictionary(15, false, vec![Some(1u8), Some(0), Some(1)])]
+    #[case::canonical_i128(38, false, vec![Some(1u8), Some(0)].repeat(8))]
+    #[case::shared_with_nullable_codes(15, true, vec![Some(1u8), None].repeat(8))]
+    fn test_decimal128_dictionary_without_early_widening(
+        #[case] precision: u8,
+        #[case] shared: bool,
+        #[case] codes: Vec<Option<u8>>,
+    ) -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let distinct = [-123i64, 456];
+        let expected = codes
+            .iter()
+            .map(|code| code.map(|code| i128::from(distinct[usize::from(code)])))
+            .collect::<Decimal128Array>()
+            .with_precision_and_scale(precision, 2)?;
+        let values = DecimalArray::from_iter(distinct, DecimalDType::new(precision, 2));
+        let values = if shared {
+            Shared::new(values.into_array()).into_array()
+        } else {
+            values.into_array()
+        };
+        let codes = if codes.iter().all(Option::is_some) {
+            PrimitiveArray::from_iter(codes.into_iter().flatten())
+        } else {
+            PrimitiveArray::from_option_iter(codes)
+        };
+        let dict = DictArray::try_new(codes.into_array(), values)?;
+        let field = Field::new("", DataType::Decimal128(precision, 2), true);
+        let traced = trace_op(|| dict.execute_arrow(Some(&field), &mut ctx))?;
+        assert_arrow_eq(&traced.output, expected);
+        if precision < 38 {
+            let trace = traced.trace.to_string();
+            assert!(!trace.contains("decimal(38,2)"), "{trace}");
+        }
+        Ok(())
+    }
+
     #[rstest]
     fn test_narrow_byte_parts_to_decimal128(
         #[values(false, true)] nullable: bool,
