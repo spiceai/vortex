@@ -534,14 +534,14 @@ impl Claim {
     /// loaded; its rows come back unset, which callers intersecting with `selection` can't tell
     /// apart from a real answer. Where `selection` has already resolved, as it has for pruning,
     /// probes start here rather than when the future is polled, so a split registers its index IO
-    /// as early as its data IO. Otherwise only partitions already probed start now, and the rest
-    /// wait on `selection`.
+    /// as early as its data IO. A pending selection must resolve before we start or reuse a
+    /// probe, since even a cached probe can block or return an error.
     fn mask(
         self: &Arc<Self>,
         row_range: &Range<u64>,
         selection: MaskFuture,
     ) -> VortexResult<BoxFuture<'static, VortexResult<Mask>>> {
-        let resolved = selection.clone().now_or_never().transpose()?;
+        let resolved = selection.peek();
 
         let mut parts = Vec::new();
         for partition in self.partitions.overlapping(row_range) {
@@ -553,12 +553,8 @@ impl Claim {
 
             let part = if self.partitions.is_declined(partition) {
                 Part::Fill(true)
-            } else if let Some(probe) = self.probes.get(&partition)
-                && is_shared_future_usable(probe.value())
-            {
-                Part::Probe(probe.clone())
             } else {
-                match &resolved {
+                match resolved {
                     Some(mask) if mask.slice(selected.clone()).all_false() => Part::Fill(false),
                     Some(_) => Part::Probe(self.probe(partition)?),
                     None => Part::Deferred(partition),
@@ -570,7 +566,7 @@ impl Claim {
         let len = usize::try_from(row_range.end - row_range.start)?;
         let claim = Arc::clone(self);
         Ok(async move {
-            let mut resolved = resolved;
+            let selection = selection.await?;
             let mut bits = BitBufferMut::with_capacity(len);
             for (local, selected, part) in parts {
                 let probe = match part {
@@ -580,13 +576,7 @@ impl Claim {
                     }
                     Part::Probe(probe) => probe,
                     Part::Deferred(partition) => {
-                        let mask = match resolved.take() {
-                            Some(mask) => mask,
-                            None => selection.clone().await?,
-                        };
-                        let skip = mask.slice(selected).all_false();
-                        resolved = Some(mask);
-                        if skip {
+                        if selection.slice(selected).all_false() {
                             bits.append_n(false, usize::try_from(local.end - local.start)?);
                             continue;
                         }

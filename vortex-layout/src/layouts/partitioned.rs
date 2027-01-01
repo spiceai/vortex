@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::ops::BitAnd;
 use std::sync::Arc;
 
 use futures::future::try_join_all;
@@ -25,6 +24,8 @@ use vortex_expr::ArrayExprExt;
 use vortex_expr::BoundExpression;
 use vortex_expr::analysis::Annotation;
 use vortex_expr::transform::BoundPartitionedExpr;
+use vortex_expr::traversal::TraversalOrder;
+use vortex_expr::traversal::pre_order_visit_down;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 use vortex_utils::aliases::hash_map::HashMap;
@@ -37,6 +38,8 @@ pub(crate) struct PartitionedEval<P> {
     expr: BoundPartitionedExpr<P>,
     /// Set when the root only packs partition results, see [`RootFields`].
     root_fields: Option<RootFields>,
+    /// Whether each partition may evaluate as a mask even on excluded rows.
+    mask_safe: Box<[bool]>,
 }
 
 /// A root of the form `pack(name: $.partition, ...)`, which assembles partition results into a
@@ -58,8 +61,37 @@ impl<P> PartitionedEval<P> {
     {
         expr.collapse_single_partitions()?;
         let root_fields = RootFields::try_new(&expr);
-        Ok(Self { expr, root_fields })
+        let mask_safe = expr
+            .partitions
+            .iter()
+            .map(can_mask_selected_rows)
+            .collect::<VortexResult<_>>()?;
+        Ok(Self {
+            expr,
+            root_fields,
+            mask_safe,
+        })
     }
+}
+
+/// A mask loses nulls and may evaluate rows outside the selection. Even an infallible
+/// comparison can have a fallible child, such as checked arithmetic.
+fn can_mask_selected_rows(expr: &BoundExpression) -> VortexResult<bool> {
+    if !matches!(expr.dtype(), DType::Bool(Nullability::NonNullable)) {
+        return Ok(false);
+    }
+    let mut safe = true;
+    pre_order_visit_down(expr, |node| {
+        if node
+            .as_scalar()
+            .is_some_and(|f| !f.signature().is_infallible())
+        {
+            safe = false;
+            return Ok(TraversalOrder::Stop);
+        }
+        Ok(TraversalOrder::Continue)
+    })?;
+    Ok(safe)
 }
 
 impl RootFields {
@@ -101,67 +133,66 @@ impl<P: Send + Sync + 'static> PartitionedEval<P> {
         array_fn: impl Fn(&P, &BoundExpression, MaskFuture) -> VortexResult<ArrayFuture>,
         session: VortexSession,
     ) -> VortexResult<MaskFuture> {
-        // A selection can be sparse over the split but dense in a single
-        // chunk. Use the projection path for every partition, even boolean
-        // ones, so that the same rows reach the root in the same order.
-        // Build just one evaluation per partition while the mask is pending.
         if mask.peek().is_some_and(Mask::all_false) {
             return Ok(mask);
         }
-        if !mask.peek().is_some_and(Mask::all_true) {
-            let projected = self.into_array_future(mask.clone(), array_fn)?;
-            return Ok(MaskFuture::new(mask.len(), async move {
-                let mask = mask.await?;
-                if mask.all_false() {
-                    return Ok(mask);
-                }
-                let array = projected.await?;
-                let mut ctx = session.create_execution_ctx();
-                let result = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
-                Ok(mask.intersect_by_rank(&result))
-            }));
-        }
-
-        // Construct evaluations for each child.
+        let all_rows = mask.peek().is_some_and(Mask::all_true);
+        // Register each read once, before awaiting the selection, so overlapping splits can
+        // share dictionary predicates and index probes.
         let field_evals: Vec<_> = self
             .expr
             .partition_annotations
             .iter()
             .zip_eq(self.expr.partitions.iter())
-            .map(|(annotation, expr)| {
-                Ok::<_, VortexError>(
-                    if matches!(expr.dtype(), DType::Bool(Nullability::NonNullable)) {
-                        // If the partition evaluates to a boolean, we can evaluate it as a mask which
-                        // can often be more efficient since nulls are turned into `false` early on,
-                        // and layouts can perform predicate pruning / indexing.
-                        PartitionEval::Mask(mask_fn(annotation, expr, mask.clone())?)
-                    } else {
-                        // Otherwise, we evaluate the projection as an array, and combine the results
-                        // at the end.
-                        PartitionEval::Array(array_fn(
-                            annotation,
-                            expr,
-                            MaskFuture::new_true(mask.len()),
-                        )?)
-                    },
-                )
+            .zip_eq(self.mask_safe.iter())
+            .map(|((annotation, expr), &safe)| {
+                if safe
+                    || (all_rows && matches!(expr.dtype(), DType::Bool(Nullability::NonNullable)))
+                {
+                    Ok::<_, VortexError>(PartitionEval::Mask(mask_fn(
+                        annotation,
+                        expr,
+                        mask.clone(),
+                    )?))
+                } else {
+                    Ok(PartitionEval::Array(array_fn(
+                        annotation,
+                        expr,
+                        mask.clone(),
+                    )?))
+                }
             })
             .try_collect()?;
 
         Ok(MaskFuture::new(mask.len(), async move {
-            // TODO(ngates): ideally we'd spawn these so the CPU can be utilized more effectively.
-            let field_arrays = try_join_all(field_evals.into_iter().map(|eval| async move {
-                match eval {
-                    PartitionEval::Mask(eval) => Ok(eval.await?.into_array()),
-                    PartitionEval::Array(eval) => eval.await,
+            let mask = mask.await?;
+            if mask.all_false() {
+                return Ok(mask);
+            }
+            // Mask results use split positions. Compact them to the same ranks as projections
+            // before evaluating the root, which may itself be fallible.
+            let field_arrays = try_join_all(field_evals.into_iter().map(|eval| {
+                let selection = &mask;
+                async move {
+                    match eval {
+                        PartitionEval::Mask(eval) => {
+                            let array = eval.await?.into_array();
+                            if selection.all_true() {
+                                Ok(array)
+                            } else {
+                                array.filter(selection.clone())
+                            }
+                        }
+                        PartitionEval::Array(eval) => eval.await,
+                    }
                 }
-            }));
-            let (field_arrays, mask) = try_join!(field_arrays, mask)?;
+            }))
+            .await?;
 
             let root_scope = StructArray::try_new(
                 self.expr.partition_names.clone(),
                 field_arrays,
-                mask.len(),
+                mask.true_count(),
                 Validity::NonNullable,
             )?
             .into_array();
@@ -171,10 +202,7 @@ impl<P: Send + Sync + 'static> PartitionedEval<P> {
                 .apply_bound(&self.expr.root)?
                 .fill_null(false)?
                 .execute::<Mask>(&mut ctx)?;
-
-            let mask = mask.bitand(&root_mask);
-
-            Ok(mask)
+            Ok(mask.intersect_by_rank(&root_mask))
         }))
     }
 

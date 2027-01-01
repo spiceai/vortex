@@ -26,7 +26,9 @@ use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
+use vortex_array::arrays::BoolArray;
 use vortex_array::arrays::VarBinViewArray;
+use vortex_array::assert_arrays_eq;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
@@ -176,6 +178,14 @@ async fn write_with(
     session: &VortexSession,
     strategy: IndexedStrategy,
 ) -> VortexResult<(LayoutRef, Arc<TestSegments>)> {
+    write_column(session, strategy, text_column()).await
+}
+
+async fn write_column(
+    session: &VortexSession,
+    strategy: IndexedStrategy,
+    column: ArrayRef,
+) -> VortexResult<(LayoutRef, Arc<TestSegments>)> {
     let ctx = ArrayContext::empty();
     let segments = Arc::new(TestSegments::default());
     let (ptr, eof) = SequenceId::root().split();
@@ -184,7 +194,7 @@ async fn write_with(
         .write_stream(
             ctx.into(),
             Arc::<TestSegments>::clone(&segments),
-            text_column().to_array_stream().sequenced(ptr),
+            column.to_array_stream().sequenced(ptr),
             eof,
             session,
         )
@@ -640,10 +650,20 @@ async fn transient_index_read_recovers_on_retry() -> VortexResult<()> {
     let expr = eq(root(), lit("beta")).bind(reader.dtype())?;
     let expected = Mask::from_iter((0..ROWS.len()).map(|row| row == 2));
 
-    let err = reader
-        .pruning_evaluation(&(0..ROWS.len() as u64), &expr, Mask::new_true(ROWS.len()))?
-        .await
-        .unwrap_err();
+    let range = 0..layout.row_count();
+    let failing = reader.pruning_evaluation(&range, &expr, Mask::new_true(ROWS.len()))?;
+    // The probe is cached but has not been polled. A projection that excludes the
+    // partition must not observe its error, even when its selection arrives later.
+    let (send, recv) = oneshot::channel();
+    let pending = MaskFuture::new(ROWS.len(), async move {
+        recv.await
+            .map_err(|_| vortex_err!("selection sender dropped"))
+    });
+    let projection = reader.projection_evaluation(&range, &expr, pending)?;
+    send.send(Mask::new_false(ROWS.len()))
+        .map_err(|_| vortex_err!("projection dropped the selection"))?;
+    assert!(projection.await?.is_empty());
+    let err = failing.await.unwrap_err();
     assert!(
         err.to_string().contains("transient index read error"),
         "unexpected error: {err}"
@@ -823,6 +843,67 @@ fn segment_ids(layout: &LayoutRef) -> VortexResult<Vec<SegmentId>> {
     Ok(ids)
 }
 
+/// Exact indexes store matches only. A nullable equality needs the data to distinguish
+/// a null from a non-match, even when both survive the selection.
+#[rstest]
+#[tokio::test]
+async fn indexed_equality_projection_waits_for_selection(
+    #[values(false, true)] nullable: bool,
+) -> VortexResult<()> {
+    let session = session_with_exact_index();
+    let column = if nullable {
+        VarBinViewArray::from_iter_nullable_str([Some("a"), None, Some("b"), Some("a")])
+    } else {
+        VarBinViewArray::from_iter_str(["a", "c", "b", "a"])
+    };
+    let (layout, segments) =
+        write_column(&session, strategy(exact_configs()), column.into_array()).await?;
+    let slot = if nullable { 0 } else { 1 };
+    let expected_ids = segment_ids(
+        &layout
+            .slot(slot)?
+            .ok_or_else(|| vortex_err!("missing child"))?,
+    )?;
+    let counting = Arc::new(CountingSegments {
+        inner: segments,
+        requested: Mutex::new(Vec::new()),
+    });
+    let reader = layout.new_reader(
+        "text".into(),
+        Arc::<CountingSegments>::clone(&counting),
+        &session,
+        &Default::default(),
+    )?;
+    let expr = eq(root(), lit("a")).bind(reader.dtype())?;
+    let (send, recv) = oneshot::channel();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&polls);
+    let mask = MaskFuture::new(4, async move {
+        observed.fetch_add(1, Ordering::Relaxed);
+        recv.await
+            .map_err(|_| vortex_err!("selection sender dropped"))
+    });
+    let projection = reader.projection_evaluation(&(0..4), &expr, mask)?;
+    assert_eq!(polls.load(Ordering::Relaxed), 0);
+    send.send(Mask::from_iter([false, true, true, true]))
+        .map_err(|_| vortex_err!("projection dropped the selection"))?;
+    let result = projection.await?;
+    let expected = if nullable {
+        BoolArray::from_iter([None, Some(false), Some(true)])
+    } else {
+        BoolArray::from_iter([false, false, true])
+    };
+    assert_eq!(result.dtype(), expected.dtype());
+    assert_arrays_eq!(result, expected, &mut session.create_execution_ctx());
+    let requested = counting.requested.lock();
+    assert!(!requested.is_empty());
+    assert!(
+        requested.iter().all(|id| expected_ids.contains(id)),
+        "{requested:?}"
+    );
+    Ok(())
+}
+
 /// The two fields share an indexed column. Even when the selection is still pending, an
 /// exact answer for each field should avoid reading any data segments.
 #[rstest]
@@ -854,14 +935,18 @@ async fn partitioned_filter_uses_exact_index_with_pending_selection(
         &Default::default(),
     )?;
     let filter = or(eq(col("a"), lit(ROWS[2])), eq(col("b"), lit(ROWS[8]))).bind(reader.dtype())?;
+    let (send, recv) = oneshot::channel();
     let mask = MaskFuture::new(ROWS.len(), async move {
-        Ok(Mask::from_iter(
-            (0..ROWS.len()).map(|row| !partial || row >= 4),
-        ))
+        recv.await
+            .map_err(|_| vortex_err!("selection sender dropped"))
     });
-    let result = reader
-        .filter_evaluation(&(0..layout.row_count()), &filter, mask)?
-        .await?;
+    let evaluation = reader.filter_evaluation(&(0..layout.row_count()), &filter, mask)?;
+    assert!(counting.requested.lock().is_empty());
+    send.send(Mask::from_iter(
+        (0..ROWS.len()).map(|row| !partial || row >= 4),
+    ))
+    .map_err(|_| vortex_err!("filter dropped the selection"))?;
+    let result = evaluation.await?;
     assert_eq!(
         result,
         Mask::from_iter((0..ROWS.len()).map(|row| (!partial && row == 2) || row == 8))
