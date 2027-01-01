@@ -17,10 +17,12 @@ use futures::future::try_join_all;
 use itertools::Itertools;
 use roaring::RoaringBitmap;
 use tracing::trace;
+use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
+use vortex_array::dtype::Nullability;
 use vortex_array::scalar_fn::builtin::boolean::Boolean;
 use vortex_array::scalar_fn::builtin::operators::BooleanOperator;
 use vortex_buffer::BitBufferMut;
@@ -140,6 +142,17 @@ impl IndexedReader {
                 Ok(claims)
             }
         }
+    }
+
+    fn exact_claim(
+        &self,
+        row_range: &Range<u64>,
+        expr: &BoundExpression,
+    ) -> VortexResult<Option<Arc<Claim>>> {
+        Ok(self
+            .claims(expr)?
+            .and_then(|claims| claims.exact)
+            .filter(|claim| claim.partitions.covers(row_range)))
     }
 
     fn plan_claims(&self, expr: &BoundExpression) -> VortexResult<Option<Claims>> {
@@ -521,14 +534,14 @@ impl Claim {
     /// loaded; its rows come back unset, which callers intersecting with `selection` can't tell
     /// apart from a real answer. Where `selection` has already resolved, as it has for pruning,
     /// probes start here rather than when the future is polled, so a split registers its index IO
-    /// as early as its data IO. Otherwise only partitions already probed start now, and the rest
-    /// wait on `selection`.
+    /// as early as its data IO. A pending selection must resolve before we start or reuse a
+    /// probe, since even a cached probe can block or return an error.
     fn mask(
         self: &Arc<Self>,
         row_range: &Range<u64>,
         selection: MaskFuture,
     ) -> VortexResult<BoxFuture<'static, VortexResult<Mask>>> {
-        let resolved = selection.clone().now_or_never().transpose()?;
+        let resolved = selection.peek();
 
         let mut parts = Vec::new();
         for partition in self.partitions.overlapping(row_range) {
@@ -540,12 +553,8 @@ impl Claim {
 
             let part = if self.partitions.is_declined(partition) {
                 Part::Fill(true)
-            } else if let Some(probe) = self.probes.get(&partition)
-                && is_shared_future_usable(probe.value())
-            {
-                Part::Probe(probe.clone())
             } else {
-                match &resolved {
+                match resolved {
                     Some(mask) if mask.slice(selected.clone()).all_false() => Part::Fill(false),
                     Some(_) => Part::Probe(self.probe(partition)?),
                     None => Part::Deferred(partition),
@@ -557,7 +566,7 @@ impl Claim {
         let len = usize::try_from(row_range.end - row_range.start)?;
         let claim = Arc::clone(self);
         Ok(async move {
-            let mut resolved = resolved;
+            let selection = selection.await?;
             let mut bits = BitBufferMut::with_capacity(len);
             for (local, selected, part) in parts {
                 let probe = match part {
@@ -567,13 +576,7 @@ impl Claim {
                     }
                     Part::Probe(probe) => probe,
                     Part::Deferred(partition) => {
-                        let mask = match resolved.take() {
-                            Some(mask) => mask,
-                            None => selection.clone().await?,
-                        };
-                        let skip = mask.slice(selected).all_false();
-                        resolved = Some(mask);
-                        if skip {
+                        if selection.slice(selected).all_false() {
                             bits.append_n(false, usize::try_from(local.end - local.start)?);
                             continue;
                         }
@@ -689,9 +692,7 @@ impl LayoutReader for IndexedReader {
         // knows nothing about its rows. A superset claim, however many specs contributed to it,
         // can only prune, so the real predicate always re-checks through the data child. Either
         // way this reuses the cached probes, so a superset conjunct costs no extra IO here.
-        if let Some(exact) = self.claims(expr)?.and_then(|claims| claims.exact)
-            && exact.partitions.covers(row_range)
-        {
+        if let Some(exact) = self.exact_claim(row_range, expr)? {
             let index_mask = exact.mask(row_range, mask.clone())?;
             let len = mask.len();
             return Ok(MaskFuture::new(len, async move {
@@ -710,6 +711,14 @@ impl LayoutReader for IndexedReader {
         expr: &BoundExpression,
         mask: MaskFuture,
     ) -> VortexResult<ArrayFuture> {
+        // A partitioned filter projects its selected rows while the mask is pending.
+        // An exact index can supply those booleans only when false and null need no distinction.
+        if matches!(expr.dtype(), DType::Bool(Nullability::NonNullable))
+            && let Some(exact) = self.exact_claim(row_range, expr)?
+        {
+            let matches = exact.mask(row_range, mask.clone())?;
+            return Ok(async move { matches.await?.into_array().filter(mask.await?) }.boxed());
+        }
         self.data_child()?
             .projection_evaluation(row_range, expr, mask)
     }
