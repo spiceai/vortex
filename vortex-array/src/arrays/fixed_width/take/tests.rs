@@ -16,10 +16,12 @@ use super::slices::take_slices_constant_length;
 use super::take_values;
 use crate::ArrayRef;
 use crate::IntoArray;
+use crate::RecursiveCanonical;
 use crate::VortexSessionExecute;
 use crate::arrays::BoolArray;
 use crate::arrays::ConstantArray;
 use crate::arrays::DecimalArray;
+use crate::arrays::DictArray;
 use crate::arrays::PiecewiseSequenceArray;
 use crate::arrays::PrimitiveArray;
 use crate::assert_arrays_eq;
@@ -37,13 +39,14 @@ fn allocator() -> BufferAllocatorRef {
 #[test]
 fn take_four_byte_records() {
     let values = [[1u8, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]];
-    let taken = take_values(&values, &[2u32, 0], &allocator());
+    let taken = take_values(&values, &[2u32, 0], &allocator()).expect("indices are in bounds");
     assert_eq!(taken.as_slice(), &[[9, 10, 11, 12], [1, 2, 3, 4]]);
 }
 
 #[test]
 fn take_eight_byte_values() {
-    let taken = take_values(&[10i64, 20, 30], &[1u16, 2, 0], &allocator());
+    let taken =
+        take_values(&[10i64, 20, 30], &[1u16, 2, 0], &allocator()).expect("indices are in bounds");
     assert_eq!(taken.as_slice(), &[20, 30, 10]);
 }
 
@@ -59,20 +62,17 @@ fn take_small_byte_table(#[case] len: usize) {
         .iter()
         .map(|index| values[usize::from(*index)])
         .collect::<Vec<_>>();
-    assert_eq!(
-        take_values(&values, &indices, &allocator()).as_slice(),
-        expected.as_slice()
-    );
+    let taken = take_values(&values, &indices, &allocator()).expect("indices are in bounds");
+    assert_eq!(taken.as_slice(), expected.as_slice());
 }
 
 #[rstest]
 #[case::vector(64)]
 #[case::tail(128)]
-#[should_panic]
 fn take_small_byte_table_rejects_out_of_bounds_index(#[case] offset: usize) {
     let mut indices = vec![0u8; 129];
     indices[offset] = 4;
-    drop(take_values(&[10u8, 20, 30, 40], &indices, &allocator()));
+    assert!(take_values(&[10u8, 20, 30, 40], &indices, &allocator()).is_none());
 }
 
 #[rstest]
@@ -103,10 +103,16 @@ fn take_runtime_width_records(#[case] byte_width: usize) -> VortexResult<()> {
 }
 
 #[test]
-#[should_panic(expected = "take index 3 out of bounds for length 3")]
 fn fallback_take_rejects_out_of_bounds_index() {
     let values = Buffer::from_iter((0u8..).take(9)).into_byte_buffer();
-    drop(take_byte_records(&values, 3, 3, &[3u32], &allocator()));
+    let error = take_byte_records(&values, 3, 3, &[3u32], &allocator())
+        .expect_err("index 3 is out of bounds for length 3");
+    assert!(
+        error
+            .to_string()
+            .contains("take index 3 out of bounds for length 3"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -139,6 +145,25 @@ fn take_constant_length_slices() -> VortexResult<()> {
 }
 
 #[test]
+fn dictionary_code_out_of_bounds_is_an_error() -> VortexResult<()> {
+    let codes = buffer![1i32, 2];
+    let values = buffer![10i16, 20];
+    let dict = DictArray::try_new(codes.into_array(), values.into_array())?.into_array();
+
+    let error = dict
+        .execute::<RecursiveCanonical>(&mut SESSION.create_execution_ctx())
+        .map(|_| ())
+        .expect_err("code 2 is out of bounds for 2 values");
+    assert!(
+        error
+            .to_string()
+            .contains("take index 2 out of bounds for length 2"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn null_index_skips_out_of_bounds_primitive_value() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let values = PrimitiveArray::from_iter([10i32, 20, 30]);
@@ -161,11 +186,7 @@ fn null_index_skips_out_of_bounds_primitive_value() -> VortexResult<()> {
 fn null_index_skips_out_of_bounds_decimal_value() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let decimal_dtype = DecimalDType::new(19, 1);
-    let values = DecimalArray::new(
-        buffer![10i128, 20, 30],
-        decimal_dtype,
-        Validity::NonNullable,
-    );
+    let values = DecimalArray::from_iter([10i128, 20, 30], decimal_dtype);
     let indices = PrimitiveArray::new(
         buffer![1u64, 3],
         Validity::Array(BoolArray::from_iter([true, false]).into_array()),
@@ -185,8 +206,8 @@ fn null_index_skips_out_of_bounds_decimal_value() -> VortexResult<()> {
 fn decimal_i256_take_consumes_piecewise_indices() -> VortexResult<()> {
     let mut ctx = SESSION.create_execution_ctx();
     let decimal_dtype = DecimalDType::new(76, 2);
-    let values = DecimalArray::new(
-        buffer![
+    let values = DecimalArray::from_iter(
+        [
             i256::from_i128(100),
             i256::from_i128(200),
             i256::from_i128(300),
@@ -194,7 +215,6 @@ fn decimal_i256_take_consumes_piecewise_indices() -> VortexResult<()> {
             i256::from_i128(500),
         ],
         decimal_dtype,
-        Validity::NonNullable,
     );
     let starts = PrimitiveArray::from_iter([1u64, 3]).into_array();
     let lengths = PrimitiveArray::from_iter([2u64, 1]).into_array();
@@ -203,14 +223,13 @@ fn decimal_i256_take_consumes_piecewise_indices() -> VortexResult<()> {
 
     let taken = values.take(indices)?;
 
-    let expected = DecimalArray::new(
-        buffer![
+    let expected = DecimalArray::from_iter(
+        [
             i256::from_i128(200),
             i256::from_i128(300),
             i256::from_i128(400),
         ],
         decimal_dtype,
-        Validity::NonNullable,
     );
     assert_arrays_eq!(taken, expected, &mut ctx);
     Ok(())
@@ -224,32 +243,21 @@ fn decimal_i256_take_consumes_piecewise_indices() -> VortexResult<()> {
 #[case::primitive_nullable(PrimitiveArray::from_option_iter(
     [Some(1i64), None, Some(3), Some(4), None],
 ).into_array())]
-#[case::decimal_i32(DecimalArray::new(
-    buffer![1i32, 2, 3, 4, 5],
-    DecimalDType::new(5, 0),
-    Validity::NonNullable,
-).into_array())]
-#[case::decimal_i64(DecimalArray::new(
-    buffer![10i64, 20, 30, 40, 50],
-    DecimalDType::new(10, 1),
-    Validity::NonNullable,
-).into_array())]
+#[case::decimal_i32(DecimalArray::from_iter([1i32, 2, 3, 4, 5], DecimalDType::new(5, 0)).into_array())]
+#[case::decimal_i64(DecimalArray::from_iter([10i64, 20, 30, 40, 50], DecimalDType::new(10, 1)).into_array())]
 #[case::decimal_i128(DecimalArray::new(
     buffer![100i128, 200, 300, 400, 500],
     DecimalDType::new(19, 2),
     Validity::from_iter([true, false, true, true, false]),
+    &mut SESSION.create_execution_ctx(),
 ).into_array())]
-#[case::decimal_i256(DecimalArray::new(
-    buffer![
+#[case::decimal_i256(DecimalArray::from_iter([
         i256::from_i128(100),
         i256::from_i128(200),
         i256::from_i128(300),
         i256::from_i128(400),
         i256::from_i128(500),
-    ],
-    DecimalDType::new(76, 2),
-    Validity::NonNullable,
-).into_array())]
+    ], DecimalDType::new(76, 2)).into_array())]
 fn fixed_width_take_conformance(#[case] array: ArrayRef) {
     test_take_conformance(&array, &mut SESSION.create_execution_ctx());
 }

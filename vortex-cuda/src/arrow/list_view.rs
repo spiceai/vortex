@@ -17,6 +17,7 @@ use vortex::array::arrays::listview::ListViewDataParts;
 use vortex::array::arrays::primitive::PrimitiveDataParts;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::match_each_integer_ptype;
+use vortex::buffer::Alignment;
 use vortex::buffer::Buffer;
 use vortex::dtype::NativePType;
 use vortex::dtype::PType;
@@ -36,8 +37,8 @@ use super::canonical::export_list_layout;
 use crate::CudaBufferExt;
 use crate::CudaDeviceBuffer;
 use crate::CudaExecutionCtx;
-use crate::cub::exclusive_sum_i32;
 use crate::executor::CudaArrayExt;
+use crate::prefix_scan::exclusive_sum_i32;
 
 /// Export a Vortex list-view as an Arrow Device array with `List` layout using device kernels.
 ///
@@ -132,11 +133,9 @@ async fn export_device_list_view_offsets(
     ctx: &mut CudaExecutionCtx,
 ) -> VortexResult<DeviceListViewOffsets> {
     if len == 0 {
-        let offsets = ctx
-            .ensure_on_device(BufferHandle::new_host(
-                Buffer::from(vec![0i32]).into_byte_buffer(),
-            ))
-            .await?;
+        let offsets = ctx.ensure_on_device(BufferHandle::new_host(
+            Buffer::from(vec![0i32]).into_byte_buffer(),
+        ))?;
         return Ok(DeviceListViewOffsets::Contiguous(offsets));
     }
 
@@ -163,11 +162,9 @@ where
     S: NativePType + DeviceRepr + Send + Sync + 'static,
 {
     let mut status = new_list_view_status(ctx)?;
-    let scan_len = list_len + 1;
-
     let scan_input = init_list_view_rebuild_scan::<S>(&sizes, &mut status, list_len, ctx)?;
     let output_offsets = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(
-        exclusive_sum_i32(&scan_input, scan_len, ctx)?,
+        exclusive_sum_i32(&scan_input, ctx)?,
     )?));
 
     validate_list_view_rebuild_offsets::<S>(&sizes, &output_offsets, &mut status, list_len, ctx)?;
@@ -194,7 +191,8 @@ where
     check_list_view_rebuild_status(&status, ctx)?;
 
     let values = BufferHandle::new_device(Arc::new(CudaDeviceBuffer::new(output_values)?))
-        .slice(0..output_values_bytes);
+        .slice(0..output_values_bytes)
+        .ensure_aligned(Alignment::new(value_width))?;
     Ok((output_offsets, values))
 }
 
@@ -466,7 +464,7 @@ async fn rebuild_primitive_list_view_child(
         "cannot export non-contiguous device-resident ListViewArray with nullable {child_name}: GPU child validity rebuild is not implemented"
     );
 
-    let values_buffer = ctx.ensure_on_device(buffer).await?;
+    let values_buffer = ctx.ensure_on_device(buffer)?;
     let (offsets_buffer, values_buffer) = match_each_integer_ptype!(offsets_ptype, |O| {
         match_each_integer_ptype!(sizes_ptype, |S| {
             rebuild_primitive_list_view_typed::<O, S>(
@@ -484,7 +482,7 @@ async fn rebuild_primitive_list_view_child(
 
     Ok((
         offsets_buffer,
-        PrimitiveArray::from_buffer_handle(values_buffer, ptype, validity),
+        PrimitiveArray::try_from_buffer_handle(values_buffer, ptype, validity)?,
     ))
 }
 
@@ -502,7 +500,7 @@ async fn primitive_device_buffer(
     let PrimitiveDataParts { ptype, buffer, .. } = primitive.into_data_parts();
     vortex_ensure!(ptype.is_int(), "{name} must have integer type, got {ptype}");
 
-    Ok((ptype, ctx.ensure_on_device(buffer).await?))
+    Ok((ptype, ctx.ensure_on_device(buffer)?))
 }
 
 /// Compute Arrow List offsets and report whether child values must be rebuilt.

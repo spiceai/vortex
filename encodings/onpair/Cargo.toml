@@ -18,9 +18,11 @@ workspace = true
 num-traits = { workspace = true }
 onpair = { workspace = true }
 prost = { workspace = true }
+vortex-aggregates = { workspace = true }
 vortex-array = { workspace = true }
 vortex-buffer = { workspace = true }
 vortex-error = { workspace = true }
+vortex-functions = { workspace = true }
 vortex-mask = { workspace = true }
 vortex-session = { workspace = true }
 
@@ -31,8 +33,12 @@ _test-harness = ["vortex-array/_test-harness"]
 divan = { workspace = true }
 mimalloc = { workspace = true }
 rstest = { workspace = true }
-vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-array = { path = "../../vortex-array", default-features = false, features = ["_test-harness"] }
 
 [[bench]]
 name = "decode"
+harness = false
+
+[[bench]]
+name = "take"
 harness = false

@@ -91,7 +91,14 @@ pub use vortex_compressor::PlanReuseOptions;
 pub use vortex_compressor::RunChoice;
 pub use vortex_compressor::RunCompressor;
 pub use vortex_compressor::StatefulCompressor;
+pub use vortex_compressor::scheme::Child;
+pub use vortex_compressor::scheme::ChildDecision;
+pub use vortex_compressor::scheme::ChildKind;
+pub use vortex_compressor::scheme::ChildPolicy;
+pub use vortex_compressor::scheme::ChildRequest;
 pub use vortex_compressor::scheme::CompressorContext;
+pub use vortex_compressor::scheme::Encoded;
+pub use vortex_compressor::scheme::EncodedChildren;
 pub use vortex_compressor::scheme::MAX_CASCADE;
 pub use vortex_compressor::scheme::Scheme;
 pub use vortex_compressor::scheme::SchemeExt;
@@ -105,7 +112,11 @@ pub use vortex_compressor::stats::StringStats;
 
 #[cfg(test)]
 static SESSION: std::sync::LazyLock<vortex_session::VortexSession> =
-    std::sync::LazyLock::new(vortex_session::VortexSession::empty);
+    std::sync::LazyLock::new(|| {
+        let session = vortex_session::VortexSession::empty();
+        vortex_aggregates::initialize(&session);
+        session
+    });
 
 #[cfg(test)]
 mod plan_reuse_tests;

@@ -53,8 +53,9 @@ pub struct vx_array_sink {
 /// Open a file sink with an explicit layout strategy.
 ///
 /// This is a Rust API for FFI crates layered on top of `vortex-ffi`; the base C API continues to
-/// use the default write strategy. File creation and write errors are reported when the returned
-/// sink is closed.
+/// use the default write strategy. A `dtype` that the enabled editions do not permit is rejected
+/// before the file is created. File creation and write errors are reported when the returned sink
+/// is closed.
 ///
 /// # Safety
 ///
@@ -66,6 +67,7 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
     dtype: *const vx_dtype,
     strategy: Arc<dyn LayoutStrategy>,
 ) -> VortexResult<*mut vx_array_sink> {
+    vortex_ensure!(!session.is_null(), "null session");
     let session = vx_session::as_ref(session).clone();
 
     if path.ptr.is_null() {
@@ -73,20 +75,20 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
     }
     let path = unsafe { path.as_str() }?.to_string();
 
+    vortex_ensure!(!dtype.is_null(), "null dtype");
     let file_dtype = vx_dtype::as_ref(dtype);
+    let write_options = session.write_options().with_strategy(strategy);
+    // Creating the file truncates any existing one, so reject the schema first.
+    write_options.validate_dtype(file_dtype)?;
+
     // The channel size 32 was chosen arbitrarily.
     let (sink, rx) = mpsc::channel(32);
     let dtype = file_dtype.clone();
     let array_stream = ArrayStreamAdapter::new(dtype.clone(), rx.into_stream());
 
-    let writer_session = session.clone();
     let writer = session.handle().spawn(async move {
         let mut file = async_fs::File::create(path).await?;
-        writer_session
-            .write_options()
-            .with_strategy(strategy)
-            .write(&mut file, array_stream)
-            .await
+        write_options.write(&mut file, array_stream).await
     });
 
     Ok(Box::into_raw(Box::new(vx_array_sink {
@@ -100,14 +102,15 @@ pub unsafe fn vx_array_sink_open_file_with_strategy(
 /// To close the stream close the sink with `vx_array_sink_close`.
 /// "path" is copied.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_sink_open_file(
+pub unsafe extern "C" fn vx_array_sink_open_file(
     session: *const vx_session,
     path: vx_view,
     dtype: *const vx_dtype,
     error_out: *mut *mut vx_error,
 ) -> *mut vx_array_sink {
     try_or_default(error_out, || {
-        let strategy = WriteStrategyBuilder::from_session(vx_session::as_ref(session)).build();
+        vortex_ensure!(!session.is_null(), "null session");
+        let strategy = WriteStrategyBuilder::from_session(vx_session::try_as_ref(session)?).build();
         unsafe { vx_array_sink_open_file_with_strategy(session, path, dtype, strategy) }
     })
 }
@@ -117,16 +120,14 @@ pub unsafe extern "C-unwind" fn vx_array_sink_open_file(
 ///
 /// Errors if array's DType doesn't match sink's DType.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_sink_push(
+pub unsafe extern "C" fn vx_array_sink_push(
     sink: *mut vx_array_sink,
     array: *const vx_array,
     error_out: *mut *mut vx_error,
 ) {
     try_or_default(error_out, || {
-        vortex_ensure!(!array.is_null());
-        vortex_ensure!(!sink.is_null());
-
-        let array = vx_array::as_ref(array);
+        vortex_ensure!(!sink.is_null(), "null sink");
+        let array = vx_array::try_as_ref(array)?;
         let sink = unsafe { &mut *sink };
 
         vortex_ensure_eq!(*array.dtype(), sink.dtype);
@@ -139,11 +140,12 @@ pub unsafe extern "C-unwind" fn vx_array_sink_push(
 /// Closes an array sink, must be called to ensure all the values pushed to the sink are written
 /// to the external resource.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_sink_close(
+pub unsafe extern "C" fn vx_array_sink_close(
     sink: *mut vx_array_sink,
     error_out: *mut *mut vx_error,
 ) {
     try_or_default(error_out, || {
+        vortex_ensure!(!sink.is_null(), "null sink");
         let vx_array_sink {
             sink,
             writer,
@@ -163,7 +165,7 @@ pub unsafe extern "C-unwind" fn vx_array_sink_close(
 /// Abort an array sink. File footer is not written, and file is left invalid.
 /// Don't use sink after this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn vx_array_sink_abort(sink: *mut vx_array_sink) {
+pub unsafe extern "C" fn vx_array_sink_abort(sink: *mut vx_array_sink) {
     if sink.is_null() {
         return;
     }
@@ -193,7 +195,10 @@ mod tests {
     use crate::data_source::vx_data_source_options;
     use crate::dtype::vx_dtype;
     use crate::dtype::vx_dtype_free;
+    use crate::error::vx_error_code;
     use crate::error::vx_error_free;
+    use crate::error::vx_error_get_code;
+    use crate::session::vx_session_enable_edition;
     use crate::session::vx_session_free;
     use crate::session::vx_session_new;
 
@@ -242,6 +247,103 @@ mod tests {
             vx_dtype_free(vx_dtype_ptr);
             vx_session_free(session);
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_sink_writes_legacy_zone_map_for_older_edition() -> VortexResult<()> {
+        let temp_file = NamedTempFile::new()?;
+        let path = temp_file
+            .path()
+            .to_str()
+            .ok_or_else(|| vortex_err!("temporary file path is not UTF-8"))?;
+        let path = vx_view::from_str(path);
+        let array = buffer![1i32, 2, 3].into_array();
+        let dtype = vx_dtype::new(array.dtype().clone());
+        let array = vx_array::new(array);
+        let session = unsafe { vx_session_new() };
+        let mut error = std::ptr::null_mut();
+
+        let edition = vx_view::from_str("core2025.10.0");
+        assert_eq!(
+            unsafe { vx_session_enable_edition(session, edition, &raw mut error) },
+            0
+        );
+        assert!(error.is_null());
+
+        let sink = unsafe { vx_array_sink_open_file(session, path, dtype, &raw mut error) };
+        assert!(error.is_null());
+        assert!(!sink.is_null());
+
+        unsafe { vx_array_sink_push(sink, array, &raw mut error) };
+        assert!(error.is_null());
+        unsafe { vx_array_sink_close(sink, &raw mut error) };
+        assert!(error.is_null());
+
+        let reader_session = vx_session::as_ref(session).clone();
+        unsafe {
+            vx_array_free(array);
+            vx_dtype_free(dtype);
+            vx_session_free(session);
+        }
+        let bytes = ByteBuffer::from(std::fs::read(temp_file.path())?);
+        let file = reader_session.open_options().open_buffer(bytes)?;
+        assert_eq!(
+            file.footer().layout().encoding_id().as_str(),
+            "vortex.stats"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_sink_rejects_disallowed_dtype_before_truncating() -> VortexResult<()> {
+        const EXISTING: &[u8] = b"existing contents";
+
+        let temp_file = NamedTempFile::new()?;
+        std::fs::write(temp_file.path(), EXISTING)?;
+        let path = temp_file
+            .path()
+            .to_str()
+            .ok_or_else(|| vortex_err!("temporary file path is not UTF-8"))?;
+        let path = vx_view::from_str(path);
+
+        let element = DType::Primitive(
+            vortex::dtype::PType::I32,
+            vortex::dtype::Nullability::NonNullable,
+        );
+        let dtype = vx_dtype::new(DType::FixedSizeList(
+            element.into(),
+            3,
+            vortex::dtype::Nullability::NonNullable,
+        ));
+        // SAFETY: `vx_session_new` has no preconditions and returns an owned session pointer.
+        let session = unsafe { vx_session_new() };
+        let mut error = std::ptr::null_mut();
+
+        let edition = vx_view::from_str("core2025.05.0");
+        // SAFETY: `session` is a live owned pointer, `edition` is valid UTF-8, and `error` is a
+        // valid writable out-pointer.
+        assert_eq!(
+            unsafe { vx_session_enable_edition(session, edition, &raw mut error) },
+            0
+        );
+        assert!(error.is_null());
+
+        // SAFETY: `session`, `path`, `dtype`, and `error` are valid pointers for this call.
+        let sink = unsafe { vx_array_sink_open_file(session, path, dtype, &raw mut error) };
+        assert!(sink.is_null());
+        assert!(!error.is_null());
+
+        // SAFETY: `error`, `dtype`, and `session` are non-null owned FFI handles allocated above.
+        unsafe {
+            vx_error_free(error);
+            vx_dtype_free(dtype);
+            vx_session_free(session);
+        }
+        assert_eq!(std::fs::read(temp_file.path())?, EXISTING);
+
+        Ok(())
     }
 
     #[test]
@@ -380,6 +482,42 @@ mod tests {
 
             vx_error_free(error);
             vx_dtype_free(vx_dtype_ptr);
+            vx_session_free(session);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_sink_null_pointers() {
+        // SAFETY: `session` and `dtype` stay live until freed below, and the sink entry points
+        // accept null pointers and report them through `error_out`.
+        unsafe {
+            let session = vx_session_new();
+            let temp_file = NamedTempFile::new().unwrap();
+            let path = vx_view::from_str(temp_file.path().to_str().unwrap());
+            let dtype = vx_dtype::new(DType::Primitive(vortex::dtype::PType::I32, false.into()));
+
+            let mut error = std::ptr::null_mut();
+            let sink = vx_array_sink_open_file(std::ptr::null(), path, dtype, &raw mut error);
+            assert!(sink.is_null());
+            assert!(!error.is_null());
+            assert_eq!(vx_error_get_code(error), vx_error_code::VX_ERROR_CODE_OTHER);
+            vx_error_free(error);
+
+            error = std::ptr::null_mut();
+            let sink = vx_array_sink_open_file(session, path, std::ptr::null(), &raw mut error);
+            assert!(sink.is_null());
+            assert!(!error.is_null());
+            assert_eq!(vx_error_get_code(error), vx_error_code::VX_ERROR_CODE_OTHER);
+            vx_error_free(error);
+
+            error = std::ptr::null_mut();
+            vx_array_sink_close(std::ptr::null_mut(), &raw mut error);
+            assert!(!error.is_null());
+            assert_eq!(vx_error_get_code(error), vx_error_code::VX_ERROR_CODE_OTHER);
+            vx_error_free(error);
+
+            vx_dtype_free(dtype);
             vx_session_free(session);
         }
     }

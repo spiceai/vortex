@@ -23,9 +23,10 @@
 //! into the per-row slots from left to right.
 //!
 //! Supported logical types are nulls, booleans, primitive integers and floats, decimals,
-//! UTF-8 and binary values, structs, fixed-size and variable-size lists, and maps. Extension,
-//! variant, and union arrays are rejected because this crate does not define a total ordering
-//! for them.
+//! UTF-8 and binary values, structs, fixed-size and variable-size lists, maps, and extension
+//! types that hold [`Ord`](vortex_array::dtype::Claim::Ord) and have a supported storage dtype.
+//! An extension value encodes as its storage value, including inside a container. Every column
+//! must hold `Ord`, which excludes variants and unions.
 //!
 //! The byte-level format is documented in the row encoding spec:
 //! <https://docs.vortex.dev/specs/row-encoding.html>.
@@ -36,6 +37,8 @@ mod encoder;
 mod options;
 mod size;
 
+#[cfg(test)]
+mod property_tests;
 #[cfg(test)]
 mod tests;
 
@@ -48,7 +51,7 @@ pub use encoder::convert_columns_with_options;
 pub use options::RowEncodingOptions;
 pub use options::RowSortField;
 pub use size::RowSize;
-use vortex_array::scalar_fn::session::ScalarFnSessionExt;
+use vortex_array::session::SessionRegisterExt;
 use vortex_session::VortexSession;
 
 /// Register the row-encoding scalar functions ([`RowSize`] and [`RowEncode`]) on the given
@@ -58,6 +61,6 @@ use vortex_session::VortexSession;
 /// expression layer. The direct [`RowEncoder`] API constructs the scalar-function calls
 /// itself and does not require global registration.
 pub fn initialize(session: &VortexSession) {
-    session.scalar_fns().register(RowSize);
-    session.scalar_fns().register(RowEncode);
+    session.register_scalar_fn(RowSize);
+    session.register_scalar_fn(RowEncode);
 }

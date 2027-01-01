@@ -24,6 +24,8 @@ bool duckdb_table_function_pushdown_complex_filter(void *bind,
                                                    duckdb_vx_expr expr,
                                                    duckdb_vx_error *error);
 
+extern bool duckdb_table_function_supports_pushdown_type(const void *bind, size_t column_id);
+
 extern
 bool duckdb_table_function_pushdown_projection_expression(void *bind,
                                                           duckdb_vx_expr expr,
@@ -100,6 +102,8 @@ extern bool duckdb_reader_initialize(const void *global, void *file, duckdb_vx_e
 
 extern duckdb_logical_type duckdb_reader_bind_column_type(const void *bind, size_t index);
 
+extern bool duckdb_reader_has_projection_expression(const void *bind, size_t index);
+
 extern bool duckdb_reader_is_aggregate(const void *bind);
 
 extern bool duckdb_reader_try_initialize_scan(void *local, void *file);
@@ -127,6 +131,7 @@ duckdb_vx_data duckdb_copy_function_copy_to_bind(const char *const *column_names
                                                  size_t column_name_count,
                                                  const duckdb_logical_type *column_types,
                                                  size_t column_type_count,
+                                                 const char *edition,
                                                  duckdb_vx_error *error_out);
 
 extern

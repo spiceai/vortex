@@ -5,18 +5,21 @@
 
 use std::sync::Arc;
 
+use smallvec::SmallVec;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldName;
 use vortex_array::dtype::FieldNames;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
 use vortex_array::dtype::StructFields;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
@@ -67,8 +70,17 @@ pub(crate) struct SizePassResult {
     pub columns: Vec<PreparedField>,
 }
 
-/// Walk N input columns once, classifying each as fixed-width or variable-length and
-/// accumulating per-row size contributions.
+/// Returns whether [`RowSize`] and [`RowEncode`](super::encode::RowEncode) execute these column
+/// dtypes: at least one column, one sort field per column, and a dtype the row codec encodes.
+pub(crate) fn supports_row_encoding(options: &RowEncodingOptions, args: &[DType]) -> bool {
+    !args.is_empty()
+        && options.len() == args.len()
+        && args
+            .iter()
+            .all(|dtype| dtype.holds(Claim::Ord) && codec::row_width_for_dtype(dtype).is_ok())
+}
+
+/// Validate the column dtypes before computing their per-row size contributions.
 ///
 /// Fixed-width columns contribute a single scalar increment to `fixed_per_row`; they do
 /// not touch `var_lengths`. Variable-length columns add per-row contributions into the
@@ -78,6 +90,7 @@ pub(crate) struct SizePassResult {
 /// `Struct { fixed, var }`) and the [`RowEncode`](super::encode::RowEncode) pipeline
 /// (which reuses the canonicalized columns for the encode pass).
 pub(crate) fn compute_sizes(
+    function: ScalarFnId,
     options: &RowEncodingOptions,
     args: &dyn ExecutionArgs,
     ctx: &mut ExecutionCtx,
@@ -95,13 +108,9 @@ pub(crate) fn compute_sizes(
     }
     let nrows = args.row_count();
 
-    let mut columns: Vec<PreparedField> = Vec::with_capacity(n_inputs);
-    let mut col_kinds: Vec<ColKind> = Vec::with_capacity(n_inputs);
-    let mut fixed_per_row: u32 = 0;
-    let mut var_lengths: Option<Vec<u32>> = None;
-    let mut first_varlen_idx: Option<usize> = None;
-    let mut running_fixed_prefix: u32 = 0;
-
+    // Direct RowEncoder calls bypass return_dtype. Reject unsupported columns before
+    // canonicalizing any of the inputs.
+    let mut inputs: SmallVec<[(ArrayRef, RowWidth); 4]> = SmallVec::with_capacity(n_inputs);
     for i in 0..n_inputs {
         let col = args.get(i)?;
         if col.len() != nrows {
@@ -112,9 +121,21 @@ pub(crate) fn compute_sizes(
                 nrows
             );
         }
+        col.dtype().require_claim(Claim::Ord, function)?;
         let width = codec::row_width_for_dtype(col.dtype())?;
+        inputs.push((col, width));
+    }
+
+    let mut columns: Vec<PreparedField> = Vec::with_capacity(n_inputs);
+    let mut col_kinds: Vec<ColKind> = Vec::with_capacity(n_inputs);
+    let mut fixed_per_row: u32 = 0;
+    let mut var_lengths: Option<Vec<u32>> = None;
+    let mut first_varlen_idx: Option<usize> = None;
+    let mut running_fixed_prefix: u32 = 0;
+
+    for (i, (col, width)) in inputs.into_iter().enumerate() {
         // Canonicalize once and reuse for both sizing (variable columns) and encoding.
-        let canonical = col.execute::<vortex_array::Canonical>(ctx)?;
+        let canonical = codec::canonicalize_storage(col, ctx)?;
         match width {
             RowWidth::Fixed(w) => {
                 col_kinds.push(ColKind::Fixed {
@@ -213,8 +234,17 @@ impl ScalarFnVTable for RowSize {
         ChildName::from(Arc::from(format!("col_{}", child_idx)))
     }
 
-    fn return_dtype(&self, _options: &Self::Options, _args: &[DType]) -> VortexResult<DType> {
+    fn return_dtype(&self, _options: &Self::Options, args: &[DType]) -> VortexResult<DType> {
+        let function = self.id();
+        for dtype in args {
+            dtype.require_claim(Claim::Ord, function)?;
+        }
+
         Ok(row_size_struct_dtype())
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        supports_row_encoding(options, args)
     }
 
     fn execute(
@@ -224,7 +254,7 @@ impl ScalarFnVTable for RowSize {
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
         let nrows = args.row_count();
-        let result = compute_sizes(options, args, ctx)?;
+        let result = compute_sizes(self.id(), options, args, ctx)?;
         let fixed_array =
             ConstantArray::new(Scalar::from(result.fixed_per_row), nrows).into_array();
         let var_array = match result.var_lengths {

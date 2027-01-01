@@ -3,6 +3,7 @@
 
 use std::cmp;
 use std::iter;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::sync::Arc;
 use std::task::Poll;
@@ -20,24 +21,30 @@ use itertools::Either;
 use itertools::Itertools;
 use vortex_array::ArrayRef;
 use vortex_array::dtype::DType;
-use vortex_array::expr::BoundExpression;
 use vortex_array::iter::ArrayIterator;
 use vortex_array::iter::ArrayIteratorAdapter;
+use vortex_array::optimizer::ArrayOptimizer;
 use vortex_array::stream::ArrayStream;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
+use vortex_error::vortex_ensure;
+use vortex_expr::BoundExpression;
 use vortex_io::runtime::BlockingRuntime;
 use vortex_io::session::RuntimeSessionExt;
 use vortex_scan::row_mask::RowMask;
 use vortex_scan::selection::Selection;
 use vortex_session::VortexSession;
 
+use crate::LayoutReader;
 use crate::LayoutReaderRef;
 use crate::scan::filter::FilterExpr;
 use crate::scan::limit::RowLimit;
 use crate::scan::limit::ScanLimit;
+use crate::scan::metrics::ScanMetrics;
+use crate::scan::metrics::ScanRecorder;
+use crate::scan::metrics::ScanUsage;
 use crate::scan::scan_builder::SplitConcurrency;
 use crate::scan::split_gate::DecodePermit;
 use crate::scan::split_gate::GatedSplit;
@@ -46,7 +53,6 @@ use crate::scan::splits::Splits;
 use crate::scan::tasks::SplitFuture;
 use crate::scan::tasks::TaskContext;
 use crate::scan::tasks::split_exec;
-use crate::scan::tasks::split_projection;
 
 /// A projected subset (by indices, range, and filter) of rows from a Vortex data source.
 ///
@@ -65,17 +71,24 @@ pub struct RepeatedScan<A> {
     /// The natural splits of the file.
     splits: Splits,
     /// How many splits to make progress on concurrently.
-    concurrency: SplitConcurrency,
+    concurrency: SplitLimits,
     /// Splits allowed in flight beyond `concurrency`, see
     /// [`ScanBuilder::with_split_io_overlap`](crate::scan::scan_builder::ScanBuilder::with_split_io_overlap).
-    max_splits_in_flight: Option<usize>,
+    io_overlap: Option<usize>,
     /// Function to apply to each [`ArrayRef`] within the spawned split tasks.
     map_fn: MapFn<A>,
+    /// Caller-owned usage that every execution adds to.
+    usage: Option<Arc<ScanUsage>>,
+    /// Registry counters that every execution adds to.
+    metrics: Option<ScanMetrics>,
     /// Maximal number of rows to read (after filtering).
     limit: Option<ScanLimit>,
     /// The dtype of the projected arrays.
     dtype: DType,
 }
+
+/// Split tasks for one scan execution.
+pub type ScanTasks<A> = Vec<BoxFuture<'static, VortexResult<Option<A>>>>;
 
 /// A function applied to each projected split array.
 type MapFn<A> = Arc<dyn Fn(ArrayRef) -> VortexResult<A> + Send + Sync>;
@@ -114,22 +127,34 @@ impl<A: 'static + Send> RepeatedScan<A> {
     /// Every split's reads are registered when its future is built, so the configured
     /// concurrency does not bound this. Prefer [`Self::execute_stream`], which builds the same
     /// tasks lazily so that the concurrency bounds how many splits have reads in flight.
-    pub fn execute(
-        &self,
-        row_range: Option<Range<u64>>,
-    ) -> VortexResult<Vec<BoxFuture<'static, VortexResult<Option<A>>>>> {
+    pub fn execute(&self, row_range: Option<Range<u64>>) -> VortexResult<ScanTasks<A>> {
         if self.limit.is_some() {
             vortex_bail!("Split futures do not support row limits; use a scan stream or iterator");
         }
+        self.check_row_range(row_range.as_ref())?;
 
         let ctx = self.task_context();
-        self.split_masks(row_range)
-            .map(|row_mask| Ok(map_split(split_exec(&ctx, row_mask)?, &self.map_fn)))
+        let mut masks = self.split_masks(row_range).peekable();
+        if masks.peek().is_some() && can_prune_file(&ctx)? {
+            return Ok(Vec::new());
+        }
+        masks
+            .map(|mask| Ok(map_split(split_exec(&ctx, mask)?, &self.map_fn)))
             .collect()
     }
 
     pub fn dtype(&self) -> &DType {
         &self.dtype
+    }
+
+    fn check_row_range(&self, row_range: Option<&Range<u64>>) -> VortexResult<()> {
+        let Some(range) = row_range else {
+            return Ok(());
+        };
+        let len = self.layout_reader.row_count();
+        vortex_ensure!(range.start <= len);
+        vortex_ensure!(range.end <= len);
+        Ok(())
     }
 
     /// Constructor just to allow `scan_builder` to create a `RepeatedScan`.
@@ -146,9 +171,11 @@ impl<A: 'static + Send> RepeatedScan<A> {
         row_range: Option<Range<u64>>,
         selection: Selection,
         splits: Splits,
-        concurrency: SplitConcurrency,
-        max_splits_in_flight: Option<usize>,
+        concurrency: SplitLimits,
+        io_overlap: Option<usize>,
         map_fn: MapFn<A>,
+        usage: Option<Arc<ScanUsage>>,
+        metrics: Option<ScanMetrics>,
         limit: Option<ScanLimit>,
         dtype: DType,
     ) -> Self {
@@ -162,13 +189,16 @@ impl<A: 'static + Send> RepeatedScan<A> {
             selection,
             splits,
             concurrency,
-            max_splits_in_flight,
+            io_overlap,
             map_fn,
+            usage,
+            metrics,
             limit,
             dtype,
         }
     }
 
+    /// Each execution gets its own recorder, so file events count once for each execution.
     fn task_context(&self) -> Arc<TaskContext> {
         Arc::new(TaskContext {
             filter: self
@@ -177,6 +207,8 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 .map(|filter| Arc::new(FilterExpr::new(filter))),
             reader: Arc::clone(&self.layout_reader),
             projection: self.projection.clone(),
+            session: self.session.clone(),
+            recorder: ScanRecorder::new(self.usage.clone(), self.metrics.clone()),
         })
     }
 
@@ -240,9 +272,7 @@ impl<A: 'static + Send> RepeatedScan<A> {
     fn split_masks(&self, row_range: Option<Range<u64>>) -> impl Iterator<Item = RowMask> + '_ {
         self.split_ranges(row_range)
             .into_iter()
-            .filter(|range| range.start < range.end)
-            .map(|range| self.selection.row_mask(&range))
-            .filter(|row_mask| !row_mask.mask().all_false())
+            .filter_map(|range| selected_mask(&self.selection, &range))
     }
 
     /// Execute the scan over `row_range` as a stream of the mapped split arrays.
@@ -252,20 +282,35 @@ impl<A: 'static + Send> RepeatedScan<A> {
         &self,
         row_range: Option<Range<u64>>,
     ) -> VortexResult<BoxStream<'static, VortexResult<A>>> {
-        let concurrency = self.concurrency.effective();
+        self.check_row_range(row_range.as_ref())?;
+        let concurrency = self.concurrency.splits_in_flight();
         let handle = self.session.handle();
         let ordered = self.ordered;
+        let limit = self.limit.as_ref().map(ScanLimit::budget);
+        if limit.as_ref().is_some_and(RowLimit::is_exhausted) {
+            return Ok(stream::empty().boxed());
+        }
         let ctx = self.task_context();
+        let mut ranges = self.split_ranges(row_range).into_iter();
+        let first_mask = ranges
+            .by_ref()
+            .find_map(|range| selected_mask(&self.selection, &range));
+        let Some(first_mask) = first_mask else {
+            return Ok(stream::empty().boxed());
+        };
+        if can_prune_file(&ctx)? {
+            return Ok(stream::empty().boxed());
+        }
 
         // Only an unordered scan can overlap I/O: see `ScanBuilder::with_split_io_overlap`.
-        let gate = match self.max_splits_in_flight {
+        let gate = match self.io_overlap.map(|max| self.concurrency.capped(max)) {
             Some(max) if !ordered && max > concurrency => Some((SplitGate::new(concurrency), max)),
             _ => None,
         };
 
         let map_fn = &self.map_fn;
 
-        let arrays = match self.limit.as_ref().map(ScanLimit::budget) {
+        let arrays = match limit {
             // With a filter, a split's output row count is unknown until its filter has run.
             // Splits therefore filter and project ahead of the consumer, and the rows they
             // return are taken from the limit as they are emitted, discarding the excess. Split
@@ -275,84 +320,63 @@ impl<A: 'static + Send> RepeatedScan<A> {
                 let gate = limit.clone();
                 let selection = self.selection.clone();
                 let split_handle = handle.clone();
-                let tasks = stream::iter(self.split_ranges(row_range))
-                    .take_while(move |_| future::ready(!gate.is_exhausted()))
-                    .map(move |row_range| {
-                        let ctx = Arc::clone(&ctx);
-                        let selection = selection.clone();
-                        split_handle.spawn_nested(move |handle| async move {
-                            let task = handle
-                                .spawn_cpu(move || {
-                                    let row_mask = selection.row_mask(&row_range);
-                                    if row_mask.mask().all_false() {
-                                        return Ok(None);
-                                    }
-                                    split_exec(&ctx, row_mask).map(Some)
-                                })
-                                .await?;
-                            match task {
-                                Some(task) => task.await,
-                                None => Ok(None),
-                            }
-                        })
-                    });
+                let tasks = stream::iter(
+                    iter::once(Either::Left(first_mask)).chain(ranges.map(Either::Right)),
+                )
+                .take_while(move |_| future::ready(!gate.is_exhausted()))
+                .map(move |split| {
+                    let ctx = Arc::clone(&ctx);
+                    let selection = selection.clone();
+                    split_handle.spawn_nested(move |handle| async move {
+                        let task = handle
+                            .spawn_cpu(move || {
+                                let Some(row_mask) =
+                                    split.either(Some, |range| selected_mask(&selection, &range))
+                                else {
+                                    return Ok(None);
+                                };
+                                split_exec(&ctx, row_mask).map(Some)
+                            })
+                            .await?;
+                        match task {
+                            Some(task) => task.await,
+                            None => Ok(None),
+                        }
+                    })
+                });
                 let map_fn = Arc::clone(map_fn);
                 let arrays = buffer(tasks, ordered, concurrency)
                     .filter_map(|array| future::ready(array.transpose()))
                     .boxed();
+                let session = self.session.clone();
                 let mapped = limit_rows(arrays, limit).map(move |array| {
                     let map_fn = Arc::clone(&map_fn);
-                    handle.spawn_cpu(move || map_fn(array?))
+                    let session = session.clone();
+                    handle.spawn_cpu(move || map_fn(array?.optimize_ctx(&session)?))
                 });
                 buffer(mapped, ordered, concurrency)
             }
             limit => {
-                // Split tasks are built lazily, one at a time as the buffer below admits them,
-                // and each in its own task rather than on the caller's poll. Constructing a task
-                // registers its reads with the I/O system, so building every task up front
-                // would register every split's reads before the first is polled, and the
-                // configured concurrency would bound execution but not the reads in flight.
-                // Construction can also walk the layout, which must not block the poller.
-                //
-                // Without a filter, selected row counts are exact, so a limit is reserved here,
-                // on the poll and in split order, before the split's task is spawned. That is
-                // mask arithmetic only.
+                // Reserve exact unfiltered counts in split order. Only admitted tasks walk
+                // the layout and register reads, so pending I/O stays within the buffer.
                 let selection = self.selection.clone();
-                let mut ranges = self.split_ranges(row_range).into_iter();
-                let work = iter::from_fn(move || {
-                    loop {
-                        let range = ranges.next()?;
-                        if range.start >= range.end {
-                            continue;
-                        }
-                        let row_mask = selection.row_mask(&range);
-                        if row_mask.mask().all_false() {
-                            continue;
-                        }
-                        return match &limit {
-                            Some(limit) if limit.is_exhausted() => None,
-                            Some(limit) => {
-                                let mask = limit.limit(row_mask.mask().clone());
-                                Some(SplitWork::Projection(row_mask.row_range(), mask))
-                            }
-                            None => Some(SplitWork::Exec(row_mask)),
-                        };
-                    }
-                });
+                let work = iter::once(first_mask)
+                    .chain(ranges.filter_map(move |range| selected_mask(&selection, &range)))
+                    .map_while(move |row_mask| match &limit {
+                        Some(limit) if limit.is_exhausted() => None,
+                        Some(limit) => Some(RowMask::new(
+                            row_mask.row_range().start,
+                            limit.limit(row_mask.mask().clone()),
+                        )),
+                        None => Some(row_mask),
+                    });
                 let map_fn = Arc::clone(map_fn);
                 let split_gate = gate.as_ref().map(|(gate, _)| Arc::clone(gate));
                 let tasks = stream::iter(work).map(move |work| {
                     let ctx = Arc::clone(&ctx);
                     let map_fn = Arc::clone(&map_fn);
-                    // Build the split inside its admitted task so its reads register only once
-                    // admitted; a separate `spawn_cpu` is a second task on the same Tokio pool.
                     let split = async move {
-                        let task = match work {
-                            SplitWork::Exec(row_mask) => split_exec(&ctx, row_mask),
-                            SplitWork::Projection(row_range, mask) => {
-                                split_projection(&ctx, &row_range, mask)
-                            }
-                        }?;
+                        let task = split_exec(&ctx, work)?;
                         map_split(task, &map_fn).await
                     };
                     match &split_gate {
@@ -380,12 +404,21 @@ impl<A: 'static + Send> RepeatedScan<A> {
     }
 }
 
-/// What one split of an unfiltered or limit-free scan has to do once it is admitted.
-enum SplitWork {
-    /// Filter (if any) and project the rows of the mask.
-    Exec(RowMask),
-    /// Project exactly the rows of a mask whose limit was already reserved.
-    Projection(Range<u64>, vortex_mask::Mask),
+/// This function returns `None` if the selection excludes every row in `range`.
+fn selected_mask(selection: &Selection, range: &Range<u64>) -> Option<RowMask> {
+    let mask = selection.row_mask(range);
+    (!mask.mask().all_false()).then_some(mask)
+}
+
+fn can_prune_file(ctx: &TaskContext) -> VortexResult<bool> {
+    ctx.count::<true>(ScanRecorder::attempt_file_scan);
+    if let Some(filter) = &ctx.filter
+        && can_prune_conjuncts(filter, ctx.reader.as_ref())?
+    {
+        ctx.count::<true>(ScanRecorder::prune_file);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Apply `map_fn` to a split's array within the split's task.
@@ -453,6 +486,23 @@ fn stop_on_error<T: Send + 'static>(
     .boxed()
 }
 
+/// The configured decode width and the total admission cap requested by the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SplitLimits {
+    pub(crate) configured: SplitConcurrency,
+    pub(crate) max: Option<NonZeroUsize>,
+}
+
+impl SplitLimits {
+    fn capped(self, count: usize) -> usize {
+        self.max.map_or(count, |max| count.min(max.get()))
+    }
+
+    fn splits_in_flight(self) -> usize {
+        self.capped(self.configured.effective())
+    }
+}
+
 /// Run up to `concurrency` futures of `tasks` at once, in order when `ordered` is set.
 fn buffer<T: Send + 'static>(
     tasks: impl Stream<Item = impl Future<Output = T> + Send + 'static> + Send + 'static,
@@ -475,8 +525,19 @@ fn intersect_ranges(left: Option<&Range<u64>>, right: Option<Range<u64>>) -> Opt
     }
 }
 
+fn can_prune_conjuncts(filter: &FilterExpr, reader: &dyn LayoutReader) -> VortexResult<bool> {
+    // Per original conjunct: a unit is prunable wherever any of its members is.
+    for conjunct in (0..filter.conjuncts().len()).flat_map(|idx| filter.members(idx)) {
+        if reader.can_prune_file(conjunct)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -488,15 +549,40 @@ mod tests {
     use futures::stream;
     use rstest::rstest;
     use vortex_array::IntoArray;
+    use vortex_array::VortexSessionExecute;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
+    use vortex_expr::root;
     use vortex_io::runtime::AbortHandleRef;
+    use vortex_io::runtime::BlockingRuntime;
     use vortex_io::runtime::Executor;
+    use vortex_io::runtime::Handle;
+    use vortex_io::runtime::single::SingleThreadRuntime;
 
+    use super::SplitConcurrency;
+    use super::SplitLimits;
     use super::limit_rows;
     use super::stop_on_error;
+    use crate::LayoutReader;
     use crate::scan::limit::RowLimit;
+    use crate::scan::scan_builder::ScanBuilder;
+    use crate::scan::test::SCAN_SESSION;
+    use crate::scan::test::SplitProbe;
+    use crate::scan::test::TestLayoutReader;
+    use crate::scan::test::assert_bounded_scan;
+    use crate::scan::test::collect_scan_values;
+    use crate::scan::test::keep_odd;
+    use crate::scan::test::session_with_handle;
+
+    #[test]
+    fn split_cap_handles_oversized_per_worker_concurrency() {
+        let concurrency = SplitLimits {
+            configured: SplitConcurrency::PerWorker(usize::MAX),
+            max: NonZeroUsize::new(1),
+        };
+        assert_eq!(concurrency.splits_in_flight(), 1);
+    }
 
     #[rstest]
     #[case::whole_array(4)]
@@ -563,17 +649,6 @@ mod tests {
         #[case] concurrency: usize,
         #[case] ordered: bool,
     ) -> VortexResult<()> {
-        use vortex_array::VortexSessionExecute;
-        use vortex_io::runtime::BlockingRuntime;
-        use vortex_io::runtime::single::SingleThreadRuntime;
-
-        use crate::scan::scan_builder::ScanBuilder;
-        use crate::scan::test::SCAN_SESSION;
-        use crate::scan::test::SplitProbe;
-        use crate::scan::test::TestLayoutReader;
-        use crate::scan::test::assert_bounded_scan;
-        use crate::scan::test::session_with_handle;
-
         const ROW_COUNT: usize = 8;
 
         let mut ctx = SCAN_SESSION.create_execution_ctx();
@@ -627,17 +702,6 @@ mod tests {
     fn split_io_overlap_without_io_waits_keeps_splits_within_the_concurrency(
         #[case] ordered: bool,
     ) -> VortexResult<()> {
-        use vortex_array::VortexSessionExecute;
-        use vortex_io::runtime::BlockingRuntime;
-        use vortex_io::runtime::single::SingleThreadRuntime;
-
-        use crate::scan::scan_builder::ScanBuilder;
-        use crate::scan::test::SCAN_SESSION;
-        use crate::scan::test::SplitProbe;
-        use crate::scan::test::TestLayoutReader;
-        use crate::scan::test::assert_bounded_scan;
-        use crate::scan::test::session_with_handle;
-
         const ROW_COUNT: usize = 8;
 
         let mut ctx = SCAN_SESSION.create_execution_ctx();
@@ -674,6 +738,7 @@ mod tests {
     /// Scans whose splits each wait on one segment read that the test completes by hand.
     mod held_reads {
         use std::iter;
+        use std::num::NonZeroUsize;
         use std::sync::Arc;
         use std::task::Poll;
 
@@ -699,6 +764,7 @@ mod tests {
         fn held_read_scan(
             runtime: &SingleThreadRuntime,
             ordered: bool,
+            cap: Option<NonZeroUsize>,
         ) -> VortexResult<(RepeatedScan<ArrayRef>, HeldSegmentSource)> {
             let reads = HeldSegmentSource::default();
             let reader = Arc::new(
@@ -709,6 +775,7 @@ mod tests {
             let scan = ScanBuilder::new(session_with_handle(runtime.handle()), reader)
                 .with_absolute_concurrency(2)
                 .with_split_io_overlap(4)
+                .with_some_max_splits_in_flight(cap)
                 .with_ordered(ordered)
                 .prepare()?;
             Ok((scan, reads))
@@ -740,7 +807,7 @@ mod tests {
         #[test]
         fn split_io_overlap_reads_ahead_of_the_decode_permits() -> VortexResult<()> {
             let runtime = SingleThreadRuntime::default();
-            let (scan, reads) = held_read_scan(&runtime, false)?;
+            let (scan, reads) = held_read_scan(&runtime, false, None)?;
             let mut stream = scan.execute_stream(None)?;
 
             // No read completes: four splits wait on their reads, two more than the permits.
@@ -786,13 +853,32 @@ mod tests {
             Ok(())
         }
 
+        #[test]
+        fn total_split_cap_bounds_io_overlap() -> VortexResult<()> {
+            let runtime = SingleThreadRuntime::default();
+            let (scan, reads) = held_read_scan(&runtime, false, NonZeroUsize::new(3))?;
+            let mut stream = scan.execute_stream(None)?;
+
+            assert!(poll_next(&runtime, &mut stream).is_pending());
+            run_spawned_tasks_until(&runtime, "three reads requested", || reads.requested() >= 3);
+            assert_eq!(reads.requested(), 3);
+            assert_eq!(reads.held(), 3);
+
+            reads.release_all();
+            let mut values = collect_scan_values(runtime.block_on_stream(stream))?;
+            values.sort_unstable();
+            assert_eq!(values, (0..8).collect::<Vec<i32>>());
+            assert_eq!(reads.requested(), 8);
+            Ok(())
+        }
+
         /// An ordered scan ignores the overlap: it keeps only as many splits in flight as its
         /// concurrency, and a read that completes out of order neither stalls it nor reorders
         /// its rows.
         #[test]
         fn split_io_overlap_is_bypassed_by_an_ordered_scan() -> VortexResult<()> {
             let runtime = SingleThreadRuntime::default();
-            let (scan, reads) = held_read_scan(&runtime, true)?;
+            let (scan, reads) = held_read_scan(&runtime, true, None)?;
             let mut stream = scan.execute_stream(None)?;
 
             assert!(poll_next(&runtime, &mut stream).is_pending());
@@ -826,7 +912,7 @@ mod tests {
         #[test]
         fn split_io_overlap_streams_do_not_share_decode_permits() -> VortexResult<()> {
             let runtime = SingleThreadRuntime::default();
-            let (scan, reads) = held_read_scan(&runtime, false)?;
+            let (scan, reads) = held_read_scan(&runtime, false, None)?;
             let mut low = scan.execute_stream(Some(0..4))?;
             let mut high = scan.execute_stream(Some(4..8))?;
 
@@ -919,16 +1005,6 @@ mod tests {
         #[case] expected: &[i32],
         #[case] split_tasks: usize,
     ) -> VortexResult<()> {
-        use vortex_array::expr::root;
-        use vortex_io::runtime::Handle;
-
-        use crate::LayoutReader;
-        use crate::scan::scan_builder::ScanBuilder;
-        use crate::scan::test::TestLayoutReader;
-        use crate::scan::test::collect_scan_values;
-        use crate::scan::test::keep_odd;
-        use crate::scan::test::session_with_handle;
-
         let executor = Arc::new(CountingExecutor {
             inner: tokio::runtime::Handle::current(),
             spawned: AtomicUsize::new(0),

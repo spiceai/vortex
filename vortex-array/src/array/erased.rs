@@ -16,7 +16,6 @@ use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
 use vortex_error::vortex_ensure;
 use vortex_error::vortex_ensure_eq;
-use vortex_error::vortex_err;
 use vortex_error::vortex_panic;
 use vortex_mask::Mask;
 
@@ -28,31 +27,38 @@ use crate::ArrayView;
 use crate::Canonical;
 use crate::ExecutionCtx;
 use crate::ExecutionResult;
+use crate::ExecutionStep;
 use crate::IntoArray;
 use crate::VTable;
-use crate::aggregate_fn::fns::sum::sum;
 use crate::array::ArrayData;
+use crate::array::ArrayDataRef;
 use crate::array::ArrayId;
 use crate::array::ArrayInner;
 use crate::array::ArraySlots;
 use crate::array::DynArrayData;
 use crate::array::probe::ArrayProbe;
 use crate::array::probe::RepeatedArrayProbe;
+use crate::arrays::Bool;
+use crate::arrays::BoolArray;
 use crate::arrays::Constant;
 use crate::arrays::DictArray;
 use crate::arrays::FilterArray;
 use crate::arrays::SliceArray;
+use crate::arrays::bool::BoolArrayExt;
+use crate::arrays::bool::bool_bounds;
+use crate::block::BlockOp;
+use crate::block::BlockSource;
 use crate::buffer::BufferHandle;
 use crate::builders::ArrayBuilder;
 use crate::dtype::DType;
-use crate::expr::stats::Precision;
-use crate::expr::stats::Stat;
-use crate::expr::stats::StatsProviderExt;
 use crate::matcher::Matcher;
 use crate::optimizer::ArrayOptimizer;
 use crate::optimizer::OptimizedState;
 use crate::scalar::Scalar;
 use crate::scalar::ScalarValue;
+use crate::stats::Precision;
+use crate::stats::Stat;
+use crate::stats::StatsProviderExt;
 use crate::stats::StatsSetRef;
 use crate::validity::Validity;
 
@@ -110,6 +116,12 @@ impl ArrayRef {
         &self.0.data
     }
 
+    /// Takes the slots of this array when nothing else holds it, for the iterative drop of deep
+    /// trees.
+    pub(crate) fn take_slots_if_unique(&mut self) -> Option<ArraySlots> {
+        Arc::get_mut(&mut self.0).map(|inner| std::mem::take(&mut *inner.slots))
+    }
+
     /// Returns a mutable reference to the inner if this is the sole owner.
     ///
     /// The caller may change the array, so it is no longer known to be optimized.
@@ -119,6 +131,15 @@ impl ArrayRef {
         let inner = Arc::get_mut(&mut self.0)?;
         *inner.optimized.0.get_mut() = false;
         Some(inner)
+    }
+
+    pub(crate) unsafe fn inner_mut_unchecked<V: VTable>(
+        &mut self,
+    ) -> Option<&mut ArrayInner<ArrayData<V>>> {
+        let inner = self.inner_mut()?;
+        debug_assert!(inner.data.as_any().is::<ArrayData<V>>());
+        let typed = ptr::from_mut(inner).cast::<ArrayInner<ArrayData<V>>>();
+        Some(unsafe { &mut *typed })
     }
 
     /// Returns the record of whether the optimizer has already taken this array to its fixpoint.
@@ -194,7 +215,7 @@ impl ArrayHash for ArrayRef {
         self.0.dtype.hash(state);
         self.0.encoding_id.hash(state);
         self.0.slots.len().hash(state);
-        for slot in &self.0.slots {
+        for slot in self.0.slots.iter() {
             slot.array_hash(state, accuracy);
         }
         self.0
@@ -243,6 +264,13 @@ impl ArrayRef {
         self.0.encoding_id
     }
 
+    /// Returns the array's vtable and data, without its children, as an [`ArrayDataRef`].
+    ///
+    /// This copies the encoding's data.
+    pub fn array_data(&self) -> ArrayDataRef {
+        self.0.data.array_data()
+    }
+
     /// Performs a constant-time slice of the array.
     pub fn slice(&self, range: Range<usize>) -> VortexResult<ArrayRef> {
         let len = self.len();
@@ -262,40 +290,32 @@ impl ArrayRef {
             return Ok(Canonical::empty(self.dtype()).into_array());
         }
 
-        let sliced = SliceArray::try_new(self.clone(), range)?
-            .into_array()
-            .optimize()?;
+        let sliced = SliceArray::try_new(self.clone(), range)?.into_array();
 
         // Propagate some stats from the original array to the sliced array.
-        if !sliced.is::<Constant>() {
-            self.statistics().with_iter(|iter| {
-                sliced.statistics().inherit(iter.filter(|(stat, value)| {
-                    matches!(
-                        stat,
-                        Stat::IsConstant | Stat::IsSorted | Stat::IsStrictSorted
-                    ) && value
-                        .as_ref()
-                        .as_exact()
-                        .is_some_and(|v| matches!(v, ScalarValue::Bool(true)))
-                }));
-            });
-        }
+        self.statistics().with_iter(|iter| {
+            sliced.statistics().inherit(iter.filter(|(stat, value)| {
+                matches!(
+                    stat,
+                    Stat::IsConstant | Stat::IsSorted | Stat::IsStrictSorted
+                ) && value
+                    .as_ref()
+                    .as_exact()
+                    .is_some_and(|v| matches!(v, ScalarValue::Bool(true)))
+            }));
+        });
 
         Ok(sliced)
     }
 
     /// Wraps the array in a [`FilterArray`] such that it is logically filtered by the given mask.
     pub fn filter(&self, mask: Mask) -> VortexResult<ArrayRef> {
-        FilterArray::try_new(self.clone(), mask)?
-            .into_array()
-            .optimize()
+        Ok(FilterArray::try_new(self.clone(), mask)?.into_array())
     }
 
     /// Wraps the array in a [`DictArray`] such that it is logically taken by the given indices.
     pub fn take(&self, indices: ArrayRef) -> VortexResult<ArrayRef> {
-        DictArray::try_new(indices, self.clone())?
-            .into_array()
-            .optimize()
+        Ok(DictArray::try_new(indices, self.clone())?.into_array())
     }
 
     /// Execute the array to extract a scalar at the given index.
@@ -369,7 +389,7 @@ impl ArrayRef {
         match self.validity()? {
             Validity::NonNullable | Validity::AllValid => Ok(true),
             Validity::AllInvalid => Ok(false),
-            Validity::Array(a) => Ok(a.statistics().compute_min::<bool>(ctx).unwrap_or(false)),
+            Validity::Array(a) => Ok(bool_bounds(&a, ctx)?.is_some_and(|bounds| bounds.all_true)),
         }
     }
 
@@ -382,7 +402,7 @@ impl ArrayRef {
         match self.validity()? {
             Validity::NonNullable | Validity::AllValid => Ok(false),
             Validity::AllInvalid => Ok(true),
-            Validity::Array(a) => Ok(!a.statistics().compute_max::<bool>(ctx).unwrap_or(true)),
+            Validity::Array(a) => Ok(!bool_bounds(&a, ctx)?.is_none_or(|bounds| bounds.any_true)),
         }
     }
 
@@ -397,12 +417,30 @@ impl ArrayRef {
         let count = match self.validity()? {
             Validity::NonNullable | Validity::AllValid => len,
             Validity::AllInvalid => 0,
+            // The number of valid rows is the number of `true` values in the validity array, which
+            // its `Sum` statistic gives. Count canonical host bitmaps directly and fall back to
+            // decoding if the session has no `Sum` aggregate.
             Validity::Array(a) => {
-                let array_sum = sum(&a, ctx)?;
-                array_sum
-                    .as_primitive()
-                    .as_::<usize>()
-                    .ok_or_else(|| vortex_err!("sum of validity array is null"))?
+                if let Precision::Exact(count) = a.statistics().get_as::<usize>(Stat::Sum) {
+                    count
+                } else if let Some(bools) = a.as_opt::<Bool>()
+                    && a.is_host()
+                    && !a.dtype().is_nullable()
+                {
+                    let count = bools.to_bit_buffer().true_count();
+                    a.statistics()
+                        .set(Stat::Sum, Precision::exact(count as u64));
+                    count
+                } else {
+                    match a
+                        .statistics()
+                        .compute_stat(Stat::Sum, ctx)?
+                        .and_then(|sum| sum.as_primitive().as_::<usize>())
+                    {
+                        Some(count) => count,
+                        None => a.execute::<BoolArray>(ctx)?.to_bit_buffer().true_count(),
+                    }
+                }
             }
         };
         vortex_ensure!(count <= len, "Valid count exceeds array length");
@@ -424,12 +462,17 @@ impl ArrayRef {
     }
 
     /// Writes the array into the canonical builder.
+    ///
+    /// If this returns `Err`, the builder's contents are unspecified and callers must discard it
+    /// (see [`ArrayBuilder`]).
     pub fn append_to_builder(
         &self,
         builder: &mut dyn ArrayBuilder,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<()> {
-        self.0.data.append_to_builder(self, builder, ctx)
+        let array = self.optimize_ctx(ctx)?;
+
+        array.0.data.append_to_builder(&array, builder, ctx)
     }
 
     /// Returns the statistics of the array.
@@ -495,11 +538,14 @@ impl ArrayRef {
         self.as_opt::<Constant>().map(|a| a.data().scalar())
     }
 
-    /// Total size of the array in bytes, including all children and buffers.
+    /// Total buffer length across the array tree, without copying device buffers to the host.
+    ///
+    /// This counts buffer payload bytes only. Array metadata, type information and in-memory
+    /// struct sizes are not included, so an encoding with no buffers may return zero.
     pub fn nbytes(&self) -> u64 {
         let mut nbytes = 0;
         for array in self.depth_first_traversal() {
-            for buffer in array.buffers() {
+            for buffer in array.buffer_handles() {
                 nbytes += buffer.len() as u64;
             }
         }
@@ -567,7 +613,7 @@ impl ArrayRef {
     /// # Safety
     /// The caller must put back a slot with the same logical dtype and length before exposing the
     /// parent array, and must only use this for physical rewrites.
-    pub(crate) unsafe fn take_slot_unchecked(
+    pub unsafe fn take_slot_unchecked(
         mut self,
         slot_idx: usize,
     ) -> VortexResult<(ArrayRef, ArrayRef)> {
@@ -601,7 +647,7 @@ impl ArrayRef {
     /// # Safety
     /// The replacement must have the same logical dtype and length as the taken slot, and this
     /// must only be used for physical rewrites.
-    pub(crate) unsafe fn put_slot_unchecked(
+    pub unsafe fn put_slot_unchecked(
         mut self,
         slot_idx: usize,
         replacement: ArrayRef,
@@ -701,18 +747,47 @@ impl ArrayRef {
         self.0.data.reduce(self)
     }
 
-    pub fn reduce_parent(
+    /// See [`VTable::block_source`].
+    pub(crate) fn block_source(
         &self,
-        parent: &ArrayRef,
-        child_idx: usize,
-    ) -> VortexResult<Option<ArrayRef>> {
-        self.0.data.reduce_parent(self, parent, child_idx)
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockSource>>> {
+        self.0.data.block_source(self, ctx)
+    }
+
+    /// See [`VTable::block_op`].
+    pub(crate) fn block_op(
+        &self,
+        slot_idx: usize,
+        child_dtype: &DType,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Box<dyn BlockOp>>> {
+        self.0.data.block_op(self, slot_idx, child_dtype, ctx)
     }
 
     pub(crate) fn execute_encoding(self, ctx: &mut ExecutionCtx) -> VortexResult<ExecutionResult> {
-        let inner = Arc::as_ptr(&self.0);
-        // SAFETY: the Arc outlives the DynArrayData function call
-        unsafe { (&*inner).data.execute(self, ctx) }
+        let len = self.len();
+        let dtype = self.dtype().clone();
+        let stats = self.statistics().share_existing();
+        let encoding_id = self.encoding_id();
+        let result = self.execute_encoding_unchecked(ctx)?;
+
+        if matches!(result.step(), ExecutionStep::Done) {
+            if cfg!(debug_assertions) {
+                vortex_ensure_eq!(
+                    result.array().len(),
+                    len,
+                    "Result length mismatch for {encoding_id}"
+                );
+                vortex_ensure_eq!(
+                    result.array().dtype(),
+                    &dtype,
+                    "Executed canonical dtype mismatch for {encoding_id}"
+                );
+            }
+            result.array().statistics().transfer_from(&stats);
+        }
+        Ok(result)
     }
 
     /// Execute a single encoding step without applying `Done`-result postconditions.
@@ -724,11 +799,17 @@ impl ArrayRef {
         self,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ExecutionResult> {
-        let inner = Arc::as_ptr(&self.0);
-        // SAFETY: `inner` points at the allocation owned by `self.0`. `self` stays alive for the
-        // duration of the call, so the pointee remains valid. Avoiding an extra `Arc` clone here
-        // preserves uniqueness so execute-time metadata cursors can use `Arc::get_mut`.
-        unsafe { (&*inner).data.execute_unchecked(self, ctx) }
+        // Take the step as a function first, so no borrow of the array's data is live while the
+        // step runs and possibly drops the last reference. Moving `self` in without an extra
+        // `Arc` clone preserves uniqueness, so execute-time metadata cursors can use
+        // `Arc::get_mut`.
+        // The session's registry of `execute` steps first.
+        let execute = ctx
+            .registered_execute(self.0.encoding_id)
+            // TODO(joe): temporary until every encoding and scalar function registers its
+            // `execute` with the session; then an unregistered id becomes an error.
+            .unwrap_or_else(|| self.0.data.execute_fn());
+        execute(self, ctx)
     }
 
     // ArrayVisitor delegation methods

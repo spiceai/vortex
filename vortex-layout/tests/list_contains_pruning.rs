@@ -25,15 +25,15 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use vortex_aggregates::max::Max;
+use vortex_aggregates::min::Min;
+use vortex_aggregates::nan_count::NanCount;
 use vortex_array::ArrayRef;
 use vortex_array::IntoArray;
 use vortex_array::aggregate_fn::AggregateFnRef;
 use vortex_array::aggregate_fn::AggregateFnVTableExt;
 use vortex_array::aggregate_fn::EmptyOptions;
 use vortex_array::aggregate_fn::NumericalAggregateOpts;
-use vortex_array::aggregate_fn::fns::max::Max;
-use vortex_array::aggregate_fn::fns::min::Min;
-use vortex_array::aggregate_fn::fns::nan_count::NanCount;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::StructArray;
 use vortex_array::arrays::VarBinViewArray;
@@ -41,22 +41,25 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::expr::list_contains;
-use vortex_array::expr::lit;
-use vortex_array::expr::root;
 use vortex_array::scalar::Scalar;
 use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
+use vortex_expr::lit;
+use vortex_expr::root;
 use vortex_expr::stats::rewrite::BoundExpressionPruneExt;
+use vortex_functions::expr::list_contains;
 use vortex_io::session::RuntimeSession;
 use vortex_layout::layouts::zoned::zone_map::ZoneMap;
 use vortex_layout::session::LayoutSession;
 use vortex_session::VortexSession;
 
 static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
-    VortexSession::empty()
+    let session = VortexSession::empty()
         .with::<LayoutSession>()
-        .with::<RuntimeSession>()
+        .with::<RuntimeSession>();
+    vortex_aggregates::initialize(&session);
+    vortex_functions::initialize(&session);
+    session
 });
 
 /// Rows per zone. Every case states its zones as equal-length groups so that

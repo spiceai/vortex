@@ -1,4 +1,4 @@
-Data Types
+Data types
 ==========
 
 The logical types of the elements of an Array. Each logical type is implemented by a variety of
@@ -16,6 +16,7 @@ Factory Functions
 .. autofunction:: vortex.decimal
 .. autofunction:: vortex.utf8
 .. autofunction:: vortex.binary
+.. autofunction:: vortex.fixed_size_binary
 .. autofunction:: vortex.struct
 .. autofunction:: vortex.list_
 .. autofunction:: vortex.fixed_size_list
@@ -53,6 +54,13 @@ DType Classes
 
 .. autoclass:: vortex.BinaryDType
      :members:
+
+
+.. autoclass:: vortex.FixedSizeBinaryDType
+     :members:
+
+To write fixed-size binary columns, pass ``edition="preview"``
+to :func:`vortex.io.write`. Reading these files requires no opt-in.
 
 
 .. autoclass:: vortex.StructDType

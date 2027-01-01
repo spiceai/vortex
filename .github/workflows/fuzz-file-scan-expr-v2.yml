@@ -1,0 +1,23 @@
+name: Fuzz file_scan_expr_v2
+
+on:
+  workflow_run:
+    workflows: ["Fuzz Build"]
+    types: [completed]
+  workflow_dispatch: { }
+
+jobs:
+  fuzz:
+    name: "File scan expression v2 fuzz"
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      fuzz_target: file_scan_expr_v2
+      extra_flags: "-len_control=0 -max_len=16384"
+      seed_merge_timeout: 300
+    secrets: inherit

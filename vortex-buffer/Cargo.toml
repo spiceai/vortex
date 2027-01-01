@@ -23,7 +23,6 @@ warn-copy = ["dep:tracing"]
 [dependencies]
 allocator-api2 = { workspace = true }
 arrow-buffer = { workspace = true }
-bitvec = { workspace = true }
 bytes = { workspace = true }
 fearless_simd = { workspace = true }
 fearless_simd_macros = { workspace = true }
@@ -45,7 +44,8 @@ mimalloc = { workspace = true }
 num-traits = { workspace = true }
 rand = { workspace = true }
 rstest = { workspace = true }
-vortex-bench-support = { workspace = true }
+vortex-bench-support = { path = "../benchmarks/bench-support" }
+vortex-hegel = { path = "../vortex-hegel" }
 
 [[bench]]
 name = "vortex_buffer"

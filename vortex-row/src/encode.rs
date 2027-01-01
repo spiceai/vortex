@@ -15,9 +15,11 @@ use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::ListViewArray;
 use vortex_array::arrays::PrimitiveArray;
+use vortex_array::dtype::Claim;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
+use vortex_array::kernel::SupportsFn;
 use vortex_array::scalar_fn::Arity;
 use vortex_array::scalar_fn::ChildName;
 use vortex_array::scalar_fn::ExecutionArgs;
@@ -36,6 +38,7 @@ use crate::options::deserialize_row_encoding_options;
 use crate::options::serialize_row_encoding_options;
 use crate::size::ColKind;
 use crate::size::compute_sizes;
+use crate::size::supports_row_encoding;
 
 /// Variadic scalar function that encodes N input columns into a single `List<u8>`
 /// [`ListViewArray`] where row `i` contains the row-encoded bytes for column values
@@ -74,11 +77,20 @@ impl ScalarFnVTable for RowEncode {
         ChildName::from(Arc::from(format!("col_{}", child_idx)))
     }
 
-    fn return_dtype(&self, _options: &Self::Options, _args: &[DType]) -> VortexResult<DType> {
+    fn return_dtype(&self, _options: &Self::Options, args: &[DType]) -> VortexResult<DType> {
+        let function = self.id();
+        for dtype in args {
+            dtype.require_claim(Claim::Ord, function)?;
+        }
+
         Ok(DType::List(
             Arc::new(DType::Primitive(PType::U8, Nullability::NonNullable)),
             Nullability::NonNullable,
         ))
+    }
+
+    fn supports(&self, _supports: SupportsFn<'_>, options: &Self::Options, args: &[DType]) -> bool {
+        supports_row_encoding(options, args)
     }
 
     fn execute(
@@ -87,7 +99,7 @@ impl ScalarFnVTable for RowEncode {
         args: &dyn ExecutionArgs,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<ArrayRef> {
-        execute_row_encode(options, args, ctx)
+        execute_row_encode(self.id(), options, args, ctx)
     }
 
     fn is_strict(&self, _options: &Self::Options) -> bool {
@@ -100,6 +112,7 @@ impl ScalarFnVTable for RowEncode {
 }
 
 fn execute_row_encode(
+    function: ScalarFnId,
     options: &RowEncodingOptions,
     args: &dyn ExecutionArgs,
     ctx: &mut ExecutionCtx,
@@ -116,7 +129,7 @@ fn execute_row_encode(
         col_kinds,
         first_varlen_idx,
         columns,
-    } = compute_sizes(options, args, ctx)?;
+    } = compute_sizes(function, options, args, ctx)?;
 
     // ===== Phase 2: totals + buffer =====
     let var_total: u64 = var_lengths

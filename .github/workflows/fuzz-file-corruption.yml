@@ -1,0 +1,28 @@
+name: Fuzz file_corruption
+
+on:
+  workflow_run:
+    workflows: ["Fuzz Build"]
+    types: [completed]
+  workflow_dispatch: { }
+
+jobs:
+  fuzz:
+    name: "File corruption fuzz"
+    if: >-
+      github.event_name != 'workflow_run'
+      || contains(github.event.workflow_run.created_at, 'T00:')
+      || contains(github.event.workflow_run.created_at, 'T01:')
+      || contains(github.event.workflow_run.created_at, 'T02:')
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      fuzz_target: file_corruption
+      seed_merge_timeout: 300
+      attempt_fix: false
+    secrets: inherit

@@ -1,0 +1,28 @@
+name: Fuzz compress_gpu
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"  # keep in sync with CYCLE_HOURS in fuzz-run.yml
+  workflow_dispatch: { }
+
+jobs:
+  fuzz:
+    name: "GPU Compress Fuzz"
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+      pull-requests: read
+      id-token: write
+    uses: ./.github/workflows/fuzz-run.yml
+    with:
+      fuzz_target: compress_gpu
+      runner: gpu
+      extra_features: "cuda"
+      # Asan protects shadow gap with PROT_NONE which makes CUDA driver fail
+      # with an OOM-like error.
+      extra_env: "ASAN_OPTIONS=protect_shadow_gap=0"
+      jobs: 1
+      rss_limit_mb: 0  # CUDA mappings exceed 2GB RSS
+      attempt_fix: false  # fuzz-fix-issue runs without a GPU
+    secrets: inherit

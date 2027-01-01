@@ -7,13 +7,17 @@
 //! `examples/reverse_index/`), so these exercise the machinery through a test-only
 //! [`exact_value::ExactValueIndex`] instead.
 
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
-use std::num::NonZeroUsize;
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
+use futures::FutureExt;
 use futures::channel::oneshot;
+use futures::future;
 use parking_lot::Mutex;
 use roaring::RoaringBitmap;
 use rstest::rstest;
@@ -26,16 +30,21 @@ use vortex_array::arrays::VarBinViewArray;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::Nullability;
 use vortex_array::dtype::PType;
-use vortex_array::expr::BoundExpression;
-use vortex_array::expr::eq;
-use vortex_array::expr::like;
-use vortex_array::expr::lit;
-use vortex_array::expr::root;
+use vortex_array::dtype::StructFields;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::test_harness::check_metadata;
 use vortex_error::VortexResult;
 use vortex_error::vortex_bail;
 use vortex_error::vortex_err;
+use vortex_expr::BoundExpression;
+use vortex_expr::and;
+use vortex_expr::col;
+use vortex_expr::eq;
+use vortex_expr::lit;
+use vortex_expr::not_eq;
+use vortex_expr::or;
+use vortex_expr::root;
+use vortex_functions::expr::like;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -49,6 +58,7 @@ use super::IndexedLayout;
 use super::IndexedStrategy;
 use super::test_harness::check_roundtrip;
 use crate::LayoutChildType;
+use crate::LayoutPlugin;
 use crate::LayoutReaderRef;
 use crate::LayoutRef;
 use crate::LayoutStrategy;
@@ -62,6 +72,7 @@ use crate::layouts::indexed::tests::fixed_superset::FixedSupersetIndex;
 use crate::layouts::indexed::tests::fixed_superset::INDEX_ROWS;
 use crate::layouts::repartition::RepartitionStrategy;
 use crate::layouts::repartition::RepartitionWriterOptions;
+use crate::layouts::struct_::StructLayout;
 use crate::layouts::zoned::writer::ZonedLayoutOptions;
 use crate::layouts::zoned::writer::ZonedStrategy;
 use crate::scan::scan_builder::ScanBuilder;
@@ -310,6 +321,32 @@ async fn exact_index_answers_the_filter_itself() -> VortexResult<()> {
     .await?;
     assert!(excluded.all_false());
 
+    Ok(())
+}
+
+/// A scan evaluates the conjuncts over one column together, as one `AND` that no index claims as
+/// a whole. The conjunct the index claims still prunes the rows the conjunction rejects.
+#[tokio::test]
+async fn conjunction_is_pruned_by_the_conjunct_an_index_claims() -> VortexResult<()> {
+    let session = session_with_exact_index();
+    let (layout, segments) = write(
+        &session,
+        vec![IndexConfig::with_defaults(ExactValueIndex::new_ref())],
+    )
+    .await?;
+    let reader = text_reader(&session, &layout, segments)?;
+    let row_count = reader.row_count();
+    let filter =
+        and(eq(root(), lit(ROWS[2])), not_eq(root(), lit(ROWS[3]))).bind(reader.dtype())?;
+
+    let mask = reader
+        .pruning_evaluation(
+            &(0..row_count),
+            &filter,
+            Mask::new_true(usize::try_from(row_count)?),
+        )?
+        .await?;
+    assert_eq!(mask, Mask::from_iter((0..ROWS.len()).map(|row| row == 2)));
     Ok(())
 }
 
@@ -562,6 +599,73 @@ async fn index_whose_stored_dtype_no_longer_matches_its_kind_is_skipped() -> Vor
     Ok(())
 }
 
+/// A transient segment read error on an index child must not be permanently cached in either the
+/// decoded chunk cache or the partition probe cache.
+#[tokio::test]
+async fn transient_index_read_recovers_on_retry() -> VortexResult<()> {
+    struct FailOnceIndexSource {
+        inner: Arc<TestSegments>,
+        target: SegmentId,
+        calls: AtomicUsize,
+    }
+
+    impl SegmentSource for FailOnceIndexSource {
+        fn request(&self, id: SegmentId) -> SegmentFuture {
+            if id == self.target && self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return future::ready(Err(vortex_err!("transient index read error"))).boxed();
+            }
+            self.inner.request(id)
+        }
+    }
+
+    let session = session_with_exact_index();
+    let (layout, segments) = write(&session, exact_configs()).await?;
+
+    let index_segment = layout
+        .slot(1)?
+        .ok_or_else(|| vortex_err!("indexed layout missing index child"))?
+        .segment_ids()[0];
+    let source = Arc::new(FailOnceIndexSource {
+        inner: segments,
+        target: index_segment,
+        calls: AtomicUsize::new(0),
+    });
+
+    let reader = layout.new_reader(
+        "text".into(),
+        Arc::clone(&source) as Arc<dyn SegmentSource>,
+        &session,
+        &Default::default(),
+    )?;
+    let expr = eq(root(), lit("beta")).bind(reader.dtype())?;
+    let expected = Mask::from_iter((0..ROWS.len()).map(|row| row == 2));
+
+    let err = reader
+        .pruning_evaluation(&(0..ROWS.len() as u64), &expr, Mask::new_true(ROWS.len()))?
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("transient index read error"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+
+    // A later call retries the index chunk and probe, succeeds, and caches the result.
+    let mask = reader
+        .pruning_evaluation(&(0..ROWS.len() as u64), &expr, Mask::new_true(ROWS.len()))?
+        .await?;
+    assert_eq!(mask, expected);
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+
+    let cached = reader
+        .pruning_evaluation(&(0..ROWS.len() as u64), &expr, Mask::new_true(ROWS.len()))?
+        .await?;
+    assert_eq!(cached, expected);
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+
+    Ok(())
+}
+
 /// A kind's serialized form is a contract with every file already written, so each test kind's
 /// content and options must survive their own encoding.
 #[rstest]
@@ -629,7 +733,8 @@ async fn indexed_layout_metadata() -> VortexResult<()> {
     )
     .await?;
 
-    check_metadata("indexed.metadata", &layout.metadata());
+    let serialized = LayoutPlugin::serialize(&Indexed, layout.as_ref(), &session)?;
+    check_metadata("indexed.metadata", &serialized.metadata);
     Ok(())
 }
 
@@ -716,6 +821,58 @@ fn segment_ids(layout: &LayoutRef) -> VortexResult<Vec<SegmentId>> {
         }
     }
     Ok(ids)
+}
+
+/// The two fields share an indexed column. Even when the selection is still pending, an
+/// exact answer for each field should avoid reading any data segments.
+#[rstest]
+#[tokio::test]
+async fn partitioned_filter_uses_exact_index_with_pending_selection(
+    #[values(false, true)] partial: bool,
+) -> VortexResult<()> {
+    let session = session_with_exact_index();
+    let (column, segments) = write(&session, exact_configs()).await?;
+    let index_ids = segment_ids(
+        &column
+            .slot(1)?
+            .ok_or_else(|| vortex_err!("missing index"))?,
+    )?;
+    let dtype = DType::Struct(
+        StructFields::from_iter(["a", "b"].map(|name| (name, column.dtype().clone()))),
+        Nullability::NonNullable,
+    );
+    let layout = StructLayout::new(column.row_count(), dtype, vec![Arc::clone(&column), column])
+        .into_layout();
+    let counting = Arc::new(CountingSegments {
+        inner: segments,
+        requested: Mutex::new(Vec::new()),
+    });
+    let reader = layout.new_reader(
+        "pair".into(),
+        Arc::<CountingSegments>::clone(&counting),
+        &session,
+        &Default::default(),
+    )?;
+    let filter = or(eq(col("a"), lit(ROWS[2])), eq(col("b"), lit(ROWS[8]))).bind(reader.dtype())?;
+    let mask = MaskFuture::new(ROWS.len(), async move {
+        Ok(Mask::from_iter(
+            (0..ROWS.len()).map(|row| !partial || row >= 4),
+        ))
+    });
+    let result = reader
+        .filter_evaluation(&(0..layout.row_count()), &filter, mask)?
+        .await?;
+    assert_eq!(
+        result,
+        Mask::from_iter((0..ROWS.len()).map(|row| (!partial && row == 2) || row == 8))
+    );
+    let requested = counting.requested.lock();
+    assert!(!requested.is_empty());
+    assert!(
+        requested.iter().all(|id| index_ids.contains(id)),
+        "{requested:?}"
+    );
+    Ok(())
 }
 
 /// A reader over a file partitioned one block per index-child chunk, recording segment requests.
@@ -856,10 +1013,9 @@ async fn probing_loads_only_the_index_chunks_its_filter_cannot_prune() -> Vortex
         ZonedStrategy::new(
             ChunkedLayoutStrategy::new(FlatLayoutStrategy::default()),
             FlatLayoutStrategy::default(),
-            ZonedLayoutOptions {
-                block_size: NonZeroUsize::new(2).ok_or_else(|| vortex_err!("non-zero"))?,
-                ..Default::default()
-            },
+            ZonedLayoutOptions::with_one_default_zone(
+                NonZeroU32::new(2).ok_or_else(|| vortex_err!("non-zero"))?,
+            ),
         ),
         RepartitionWriterOptions {
             block_size_minimum: 0,
@@ -1088,17 +1244,17 @@ mod exact_value {
     use vortex_array::dtype::FieldNames;
     use vortex_array::dtype::Nullability::NonNullable;
     use vortex_array::dtype::StructFields;
-    use vortex_array::expr::BoundExpression;
-    use vortex_array::expr::col;
-    use vortex_array::expr::eq;
-    use vortex_array::expr::lit;
-    use vortex_array::scalar_fn::fns::binary::Binary;
-    use vortex_array::scalar_fn::fns::literal::Literal;
-    use vortex_array::scalar_fn::fns::operators::Operator;
+    use vortex_array::scalar_fn::builtin::compare::Compare;
+    use vortex_array::scalar_fn::builtin::literal::Literal;
+    use vortex_array::scalar_fn::builtin::operators::CompareOperator;
     use vortex_array::validity::Validity;
     use vortex_error::VortexResult;
     use vortex_error::vortex_bail;
     use vortex_error::vortex_err;
+    use vortex_expr::BoundExpression;
+    use vortex_expr::col;
+    use vortex_expr::eq;
+    use vortex_expr::lit;
     use vortex_session::VortexSession;
     use vortex_session::registry::CachedId;
 
@@ -1210,7 +1366,8 @@ mod exact_value {
             _options: &(),
         ) -> VortexResult<Option<IndexQueryPlan<String>>> {
             // Only `<column> == <utf8 literal>`.
-            if !expr.is::<Binary>() || *expr.as_::<Binary>() != Operator::Eq {
+            // Strings compare the same in each compare mode, so only the operator matters.
+            if !expr.is::<Compare>() || expr.as_::<Compare>().operator() != CompareOperator::Eq {
                 return Ok(None);
             }
             if !expr.child(0).is_root() || !expr.child(1).is::<Literal>() {
@@ -1485,11 +1642,11 @@ mod fixed_superset {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::dtype::PType;
-    use vortex_array::expr::BoundExpression;
-    use vortex_array::expr::eq;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::root;
     use vortex_error::VortexResult;
+    use vortex_expr::BoundExpression;
+    use vortex_expr::eq;
+    use vortex_expr::lit;
+    use vortex_expr::root;
     use vortex_session::VortexSession;
 
     use crate::layouts::indexed::IndexBuilder;

@@ -284,10 +284,13 @@ fn canonical_tpc_scale_factor(scale_factor: &str) -> String {
 /// | `Fineweb`                   | `fineweb`      | `None`              | `None`                                              | |
 /// | `GhArchive`                 | `gharchive`    | `None`              | `None`                                              | |
 /// | `Appian`                    | `appian`       | `None`              | `None`                                              | Static dataset; no scale factor. |
+/// | `TsmBench`                 | `tsm-bench`    | `None`              | `None`                                              | Fixed d1 sensor data. |
 /// | `Job`                       | `job`          | `None`              | `None`                                              | Static IMDB dataset; no scale factor. |
 /// | `PublicBi { name }`         | `public-bi`    | dataset name (e.g. `cms-provider`) | `None`               | Sub-dataset name lives in `dataset_variant`. |
 /// | `SpatialBench { scale_factor }` | `spatialbench` | `None`         | SF as string | Same canonicalization as TPC-H; no historical v2 records to merge with. |
+/// | `Tsbs` | `tsbs` | `None` | `None` | CPU-only time series for 4,000 hosts. |
 /// | `VortexQueries` | `vortex` | `None` | `None` | Own microbenchmarks |
+/// | `Westermo` | `westermo` | `None` | `None` | Fixed node_exporter dataset |
 pub fn benchmark_dataset_dims(d: &BenchmarkDataset) -> (String, Option<String>, Option<String>) {
     match d {
         BenchmarkDataset::TpcH { scale_factor } => (
@@ -335,8 +338,11 @@ pub fn benchmark_dataset_dims(d: &BenchmarkDataset) -> (String, Option<String>, 
         BenchmarkDataset::Fineweb => ("fineweb".to_string(), None, None),
         BenchmarkDataset::GhArchive => ("gharchive".to_string(), None, None),
         BenchmarkDataset::Appian => ("appian".to_string(), None, None),
+        BenchmarkDataset::TsmBench => ("tsm-bench".to_string(), None, None),
         BenchmarkDataset::Job => ("job".to_string(), None, None),
+        BenchmarkDataset::Tsbs => ("tsbs".to_string(), None, None),
         BenchmarkDataset::VortexQueries => ("vortex".to_string(), None, None),
+        BenchmarkDataset::Westermo => ("westermo".to_string(), None, None),
     }
 }
 
@@ -418,11 +424,29 @@ pub fn compression_size_record(
     value_bytes: u64,
     uncompressed_bytes: u64,
 ) -> V3Record {
+    named_compression_size_record(
+        dataset,
+        dataset_variant,
+        format.name(),
+        value_bytes,
+        uncompressed_bytes,
+    )
+}
+
+/// Build a `compression_size` record for a format that has no [`Format`] of its own, such as
+/// `parquet-snappy`, which `compress-bench` measures for size only.
+pub fn named_compression_size_record(
+    dataset: &str,
+    dataset_variant: Option<&str>,
+    format: &str,
+    value_bytes: u64,
+    uncompressed_bytes: u64,
+) -> V3Record {
     V3Record::CompressionSize(CompressionSizeRecord {
         commit_sha: GIT_COMMIT_ID.clone(),
         dataset: dataset.to_lowercase(),
         dataset_variant: dataset_variant.map(str::to_string),
-        format: format.name().to_string(),
+        format: format.to_string(),
         value_bytes,
         uncompressed_bytes,
     })
@@ -754,7 +778,10 @@ mod tests {
             (BenchmarkDataset::Fineweb, "fineweb"),
             (BenchmarkDataset::GhArchive, "gharchive"),
             (BenchmarkDataset::Appian, "appian"),
+            (BenchmarkDataset::TsmBench, "tsm-bench"),
+            (BenchmarkDataset::Westermo, "westermo"),
             (BenchmarkDataset::Job, "job"),
+            (BenchmarkDataset::Tsbs, "tsbs"),
         ] {
             let (ds, variant, sf) = benchmark_dataset_dims(&case);
             assert_eq!(ds, expected, "dataset for {case:?}");
@@ -830,6 +857,17 @@ mod tests {
             panic!("expected CompressionSize variant, got {record:?}");
         };
         assert_eq!(size.dataset, "cmsprovider");
+    }
+
+    #[test]
+    fn named_compression_size_record_keeps_the_format_name() {
+        let record = named_compression_size_record("Taxi", None, "parquet-snappy", 42, 420);
+        let V3Record::CompressionSize(size) = &record else {
+            panic!("expected CompressionSize variant, got {record:?}");
+        };
+        assert_eq!(size.dataset, "taxi");
+        assert_eq!(size.format, "parquet-snappy");
+        assert_eq!((size.value_bytes, size.uncompressed_bytes), (42, 420));
     }
 
     #[test]

@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
+#include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <thread>
 #include <vector>
 #include <vortex/scan.hpp>
@@ -171,6 +173,40 @@ TEST_CASE("Multiple paths", "[scan]") {
     REQUIRE(rows == 2 * SAMPLE_ROWS);
 }
 
+TEST_CASE("C++ data source globs require ** to include subdirectories", "[datasource]") {
+    Session session;
+    TempPath dir = TempPath::unique();
+    REQUIRE(std::filesystem::create_directory(dir.path()));
+    TempPath archive {dir.path() / "archive"};
+    REQUIRE(std::filesystem::create_directory(archive.path()));
+
+    const Array sample = vortex_test::sample_array();
+    auto write_file = [&](const TempPath &path, std::initializer_list<Array> batches) {
+        Writer writer = Writer::open(session, path.string(), sample.dtype());
+        writer.push(batches);
+        writer.finish();
+    };
+    TempPath direct {dir.path() / "part.vortex"};
+    TempPath nested {archive.path() / "part.vortex"};
+    write_file(direct, {sample});
+    write_file(nested, {sample, sample});
+
+    auto scan_rows = [&](const std::string &pattern) {
+        DataSource ds = DataSource::open(session, {(dir.path() / pattern).generic_string()});
+        Scan scan = ds.scan();
+        size_t rows = 0;
+        for (auto &partition : scan.partitions()) {
+            for (auto &batch : partition.batches()) {
+                rows += batch.size();
+            }
+        }
+        return rows;
+    };
+
+    CHECK(scan_rows("*.vortex") == SAMPLE_ROWS);
+    CHECK(scan_rows("**/*.vortex") == 3 * SAMPLE_ROWS);
+}
+
 TEST_CASE("Multithreaded scan", "[scan]") {
     Session session;
 
@@ -247,6 +283,10 @@ TEST_CASE("Project multiple fields", "[projection]") {
     auto array = partition->next();
     REQUIRE(array.has_value());
     verify_sample_array(session, *array);
+}
+
+TEST_CASE("Select invalid UTF-8 field name throws", "[projection]") {
+    REQUIRE_THROWS_AS(expr::root().select({"\xFF\xFE"}), VortexException);
 }
 
 TEST_CASE("Filter age", "[filter]") {
@@ -365,5 +405,36 @@ TEST_CASE("Selection", "[scan]") {
     REQUIRE(array->size() == 97);
 
     verify_age_field(session, array->field(0), 3, 97);
+
+    SECTION("Empty include") {
+        ScanOptions options;
+        options.selection.emplace();
+        options.selection->kind = Include;
+
+        Scan empty_scan = ds.scan(options);
+        size_t rows = 0;
+        for (Partition &part : empty_scan.partitions()) {
+            for (Array &batch : part.batches()) {
+                rows += batch.size();
+            }
+        }
+        REQUIRE(rows == 0);
+    }
+
+    SECTION("Empty exclude") {
+        ScanOptions options;
+        options.selection.emplace();
+        options.selection->kind = Exclude;
+
+        Scan empty_scan = ds.scan(options);
+        size_t rows = 0;
+        for (Partition &part : empty_scan.partitions()) {
+            for (Array &batch : part.batches()) {
+                verify_sample_array(session, batch, rows, batch.size());
+                rows += batch.size();
+            }
+        }
+        REQUIRE(rows == SAMPLE_ROWS);
+    }
 }
 } // namespace

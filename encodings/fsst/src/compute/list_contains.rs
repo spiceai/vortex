@@ -1,77 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright the Vortex contributors
 
-use std::sync::Arc;
-
 use vortex_array::ArrayRef;
 use vortex_array::ArrayView;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
 use vortex_array::arrays::BoolArray;
-use vortex_array::arrays::Constant;
 use vortex_array::arrays::ConstantArray;
 use vortex_array::dtype::DType;
-use vortex_array::dtype::Nullability;
 use vortex_array::scalar::Scalar;
 use vortex_array::scalar::ScalarValue;
-use vortex_array::scalar_fn::fns::list_contains::ListContains;
-use vortex_array::scalar_fn::fns::list_contains::ListContainsElementKernel;
-use vortex_array::scalar_fn::fns::list_contains::ListContainsOptions;
-use vortex_array::scalar_fn::fns::list_contains::PreparedSet;
 use vortex_buffer::ByteBuffer;
 use vortex_error::VortexResult;
+use vortex_functions::list_contains::ListContainsElementKernel;
+use vortex_functions::list_contains::MembershipOptions;
+use vortex_functions::list_contains::PreparedSet;
 
 use crate::FSST;
 use crate::FSSTArrayExt;
 
-/// Answers `IN` over compressed strings without decompressing any of them.
-///
-/// FSST compression under a fixed symbol table is deterministic and lossless, so
-/// two values are equal exactly when their codes are — the same property
-/// `compare_fsst_constant` relies on to answer `Eq` in compressed space.
-/// Compressing the list once therefore turns membership into a `Binary`
-/// membership test over the codes, which is a few bytes per row against the
-/// decompressed string the generic path would have to materialize.
-/// Rows per list element below which this kernel declines.
-///
-/// It compresses the whole list once per batch and saves decompressing every
-/// row, so both sides scale and which one wins is a ratio rather than a size.
-/// Measured on an 8192-row batch: a column of short words — the least
-/// compressible shape, and so the one with the least decompression to save —
-/// breaks even near 256 elements, while a column of URLs stays ahead to around
-/// 768. The lower crossover is the one to take: declining early costs a missed
-/// speedup, accepting late costs a regression.
+// Compressing the list pays off when each element saves at least 32 row decodes.
 const MIN_ROWS_PER_LIST_ELEMENT: usize = 32;
 
+// A fixed symbol table encodes equal byte strings identically, so membership can use codes.
 impl ListContainsElementKernel for FSST {
     fn list_contains(
         list: &ArrayRef,
         element: ArrayView<'_, Self>,
-        options: &ListContainsOptions,
+        options: &MembershipOptions,
         ctx: &mut ExecutionCtx,
     ) -> VortexResult<Option<ArrayRef>> {
-        // The list is compressed once and probed by every row, so it has to be
-        // the same list for every row: a constant, or the set an optimized
-        // expression prepared from one.
-        let constant = list.as_opt::<Constant>();
-        let list_scalar = if let Some(constant) = &constant {
-            constant.scalar()
+        let list_scalar = if let Some(constant) = list.as_constant() {
+            constant
         } else if let Some(set) = PreparedSet::set_of(list) {
             set.list()
         } else {
             return Ok(None);
         };
-        let list_nullability = list_scalar.dtype().nullability();
         let list_scalar = list_scalar.as_list();
         let Some(elements) = list_scalar.element_values() else {
             return Ok(None);
         };
 
-        // Executing as a parent kernel bypasses `ListContains`'s own execution,
-        // and with it the check that the list's elements and the needle are the
-        // same type. Compressing both sides to `Binary` codes would answer a
-        // mismatch that the definition rejects, so decline it here and let the
-        // generic path raise the error.
+        // Encoding both operands as binary would hide an invalid input type.
         if !list_scalar
             .element_dtype()
             .eq_ignore_nullability(element.dtype())
@@ -90,36 +61,35 @@ impl ListContainsElementKernel for FSST {
         }
 
         let compressor = element.compressor();
-        let code_dtype = DType::Binary(Nullability::NonNullable);
+        // SQL IN includes element nullability in its result even when every element is valid.
+        let nullability = list_scalar.element_dtype().nullability();
         let mut codes = Vec::with_capacity(elements.len());
         for value in elements {
             let bytes = match value {
                 Some(ScalarValue::Utf8(value)) => value.as_bytes(),
                 Some(ScalarValue::Binary(value)) => value.as_slice(),
-                // A null element has no compressed form. The generic path
-                // answers those, so hand the whole list back to it.
                 _ => return Ok(None),
             };
             codes.push(Scalar::binary(
                 ByteBuffer::from(compressor.compress(bytes)),
-                Nullability::NonNullable,
+                nullability,
             ));
         }
 
-        let code_list = Scalar::list(Arc::new(code_dtype), codes, list_nullability);
+        let code_list = Scalar::list(
+            DType::Binary(nullability),
+            codes,
+            list.dtype().nullability(),
+        );
         let needles = element.codes().into_array();
-        let len = needles.len();
-
-        // The same options, so the codes answer with the null semantics the
-        // expression asked for.
-        ListContains::try_new_opts(
-            ConstantArray::new(code_list, len).into_array(),
-            needles,
-            *options,
-        )?
-        .into_array()
-        .execute::<BoolArray>(ctx)
-        .map(|array| Some(array.into_array()))
+        options
+            .try_new_array(
+                ConstantArray::new(code_list, needles.len()).into_array(),
+                needles,
+            )?
+            .into_array()
+            .execute::<BoolArray>(ctx)
+            .map(|array| Some(array.into_array()))
     }
 }
 
@@ -137,8 +107,10 @@ mod tests {
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
     use vortex_array::scalar::Scalar;
-    use vortex_array::scalar_fn::fns::list_contains::ListContains;
     use vortex_error::VortexResult;
+    use vortex_functions::list_contains::InList;
+    use vortex_functions::list_contains::ListContains;
+    use vortex_functions::list_contains::PreparedSet;
     use vortex_session::VortexSession;
 
     use super::MIN_ROWS_PER_LIST_ELEMENT;
@@ -163,6 +135,8 @@ mod tests {
 
     static SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
         let session = VortexSession::empty();
+        vortex_array::initialize(&session);
+        vortex_functions::initialize(&session);
         crate::initialize(&session);
         session
     });
@@ -257,8 +231,69 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    fn prepared_sql_in_uses_codes_and_preserves_nullability() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let plain = VarBinArray::from_iter_nonnull(
+            (0..ROWS).map(|i| if i % 2 == 0 { "hello" } else { "world" }),
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+        let compressor = fsst_train_compressor(&plain, &mut ctx)?;
+        let compressed = fsst_compress(&plain, &compressor, &mut ctx)?.into_array();
+        let list = Scalar::list(
+            DType::Utf8(Nullability::Nullable),
+            vec![Scalar::utf8("hello", Nullability::Nullable)],
+            Nullability::NonNullable,
+        );
+        let set = PreparedSet::try_new_array(list, ROWS)?;
+        let parent = InList::try_new(compressed.clone(), set)?.into_array();
+        let result = ctx
+            .execute_parent(&parent, &compressed, 0)?
+            .expect("the FSST kernel should answer SQL IN");
+        assert_eq!(result.dtype(), &DType::Bool(Nullability::Nullable));
+        assert_eq!(
+            bool_answers(&result.execute::<BoolArray>(&mut ctx)?, &mut ctx),
+            (0..ROWS).map(|i| Some(i % 2 == 0)).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn null_list_element_defers_to_sql_membership() -> VortexResult<()> {
+        let mut ctx = SESSION.create_execution_ctx();
+        let plain = VarBinArray::from_iter(
+            (0..ROWS).map(|i| VALUES[i % VALUES.len()]),
+            DType::Utf8(Nullability::Nullable),
+        )
+        .into_array();
+        let compressor = fsst_train_compressor(&plain, &mut ctx)?;
+        let compressed = fsst_compress(&plain, &compressor, &mut ctx)?.into_array();
+        let dtype = DType::Utf8(Nullability::Nullable);
+        let list = Scalar::list(
+            dtype.clone(),
+            vec![
+                Scalar::null(dtype),
+                Scalar::utf8("world", Nullability::Nullable),
+            ],
+            Nullability::NonNullable,
+        );
+        let set = PreparedSet::try_new_array(list, ROWS)?;
+        let parent = InList::try_new(compressed.clone(), set)?.into_array();
+        assert!(ctx.execute_parent(&parent, &compressed, 0)?.is_none());
+        let result = parent.execute::<BoolArray>(&mut ctx)?;
+        assert_eq!(
+            bool_answers(&result, &mut ctx),
+            (0..ROWS)
+                .map(|i| (VALUES[i % VALUES.len()] == Some("world")).then_some(true))
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn probes_compressed_codes() -> VortexResult<()> {
-        // Long enough to take the set probe rather than OR-of-equalities.
         assert_eq!(
             answers(
                 vec!["hello", "world", "absent", "also absent", "and another"],

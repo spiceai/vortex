@@ -16,10 +16,12 @@ use vortex_array::VortexSessionExecute;
 use vortex_array::builtins::ArrayBuiltins;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
-use vortex_array::expr::BoundExpression;
 use vortex_array::serde::SerializedArray;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
+use vortex_expr::ArrayExprExt;
+use vortex_expr::BoundExpression;
+use vortex_functions::variant_get::decode_for_repeated_extraction;
 use vortex_mask::Mask;
 use vortex_session::VortexSession;
 
@@ -40,11 +42,18 @@ use crate::segments::mark_pending_wait;
 const EXPR_EVAL_THRESHOLD: f64 = 0.2;
 
 pub struct FlatReader {
-    layout: FlatLayout,
     name: Arc<str>,
     segment_source: Arc<dyn SegmentSource>,
-    session: VortexSession,
+    inner: Arc<FlatReaderInner>,
     array: WeakArraySlot,
+}
+
+/// The layout and session that evaluations borrow through one per-reader `Arc`. The session,
+/// array context and dtype are shared across a file's readers, so cloning them per evaluation
+/// would contend on their reference counts across scan threads.
+struct FlatReaderInner {
+    layout: FlatLayout,
+    session: VortexSession,
 }
 
 impl FlatReader {
@@ -55,10 +64,9 @@ impl FlatReader {
         session: VortexSession,
     ) -> Self {
         Self {
-            layout,
             name,
             segment_source,
-            session,
+            inner: Arc::new(FlatReaderInner { layout, session }),
             array: WeakArraySlot::new(),
         }
     }
@@ -68,27 +76,44 @@ impl FlatReader {
         self.array.is_live()
     }
 
-    /// Register the segment request and return a future that would resolve into the deserialised array.
-    fn array_future(&self) -> WeakArrayFuture {
+    /// Return a future for the decoded array, registering the segment early when appropriate.
+    fn array_future(&self, mask: &MaskFuture) -> WeakArrayFuture {
         self.array.get_or_init(|| {
-            let row_count = usize::try_from(self.layout.row_count())
+            let row_count = usize::try_from(self.inner.layout.row_count())
                 .vortex_expect("row count must fit in usize");
-            let segment_fut = self.segment_source.request(self.layout.segment_id());
-            let ctx = self.layout.array_ctx().clone();
-            let session = self.session.clone();
-            let dtype = self.layout.dtype().clone();
-            let array_tree = self.layout.array_tree().cloned();
+
+            let id = self.inner.layout.segment_id();
+            let defer_request = match mask.peek() {
+                Some(mask) => mask.all_false(),
+                // A pending filter can eliminate a Variant's residual payload. Keep other
+                // columns eligible to coalesce with the filter's reads.
+                None => self.inner.layout.dtype().is_variant(),
+            };
+            let segment_fut = if defer_request {
+                let source = Arc::clone(&self.segment_source);
+                async move { source.request(id).await }.boxed()
+            } else {
+                self.segment_source.request(id)
+            };
+
+            let inner = Arc::clone(&self.inner);
             async move {
                 let segment = segment_fut.await?;
-                let parts = if let Some(array_tree) = array_tree {
+                let layout = &inner.layout;
+                let parts = if let Some(array_tree) = layout.array_tree() {
                     // Use the pre-stored flatbuffer from layout metadata combined with segment buffers.
-                    SerializedArray::from_flatbuffer_and_segment(array_tree, segment)?
+                    SerializedArray::from_flatbuffer_and_segment(array_tree.clone(), segment)?
                 } else {
                     // Parse the flatbuffer from the segment itself.
                     SerializedArray::try_from(segment)?
                 };
                 parts
-                    .decode(&dtype, row_count, &ctx, &session)
+                    .decode(
+                        layout.dtype(),
+                        row_count,
+                        layout.array_ctx(),
+                        &inner.session,
+                    )
                     .map_err(Arc::new)
             }
             .boxed()
@@ -102,11 +127,11 @@ impl LayoutReader for FlatReader {
     }
 
     fn dtype(&self) -> &DType {
-        self.layout.dtype()
+        self.inner.layout.dtype()
     }
 
     fn row_count(&self) -> u64 {
-        self.layout.row_count()
+        self.inner.layout.row_count()
     }
 
     fn register_splits(
@@ -115,7 +140,7 @@ impl LayoutReader for FlatReader {
         split_range: &SplitRange,
         splits: &mut RowSplits,
     ) -> VortexResult<()> {
-        split_range.check_bounds(self.layout.row_count())?;
+        split_range.check_bounds(self.inner.layout.row_count())?;
         splits.push(split_range.root_row_range().end);
         Ok(())
     }
@@ -139,17 +164,20 @@ impl LayoutReader for FlatReader {
             .vortex_expect("Row range begin must fit within FlatLayout size")
             ..usize::try_from(row_range.end)
                 .vortex_expect("Row range end must fit within FlatLayout size");
+        if mask.peek().is_some_and(Mask::all_false) {
+            return Ok(mask);
+        }
         let name = Arc::clone(&self.name);
-        let array = self.array_future();
+        let array = self.array_future(&mask);
         let expr = expr.clone();
-        let session = self.session.clone();
+        let inner = Arc::clone(&self.inner);
 
         Ok(MaskFuture::new(mask.len(), async move {
-            // TODO(ngates): if the mask density is low enough, or if the mask is dense within a range
-            //  (as often happens with zone map pruning), then we could slice/filter the array prior
-            //  to evaluating the expression.
-            let mut array = mark_pending_wait(array).await?;
             let mask = mask.await?;
+            if mask.all_false() {
+                return Ok(mask);
+            }
+            let mut array = mark_pending_wait(array).await?;
 
             // Slice the array based on the row mask.
             if row_range.start > 0 || row_range.end < array.len() {
@@ -157,23 +185,26 @@ impl LayoutReader for FlatReader {
             }
 
             let mask_density = mask.density();
-            let array_mask = if mask_density < EXPR_EVAL_THRESHOLD {
-                // We have the choice to apply the filter or the expression first, we apply the
-                // expression first so that it can try pushing down itself and then the filter
-                // after this.
-                let array = array.apply_bound(&expr)?;
-                let array = array.filter(mask.clone())?;
-                let mut ctx = session.create_execution_ctx();
-                let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
-
-                mask.intersect_by_rank(&array_mask)
+            let sparse = mask_density < EXPR_EVAL_THRESHOLD;
+            let mut ctx = inner.session.create_execution_ctx();
+            // Filtering Variant rows before decoding bounds repeated path extraction by the
+            // surviving payload. Other encodings can push the expression into the full array.
+            let prefilter = sparse && array.dtype().is_variant();
+            if prefilter {
+                array = array.filter(mask.clone())?;
+            }
+            let array =
+                decode_for_repeated_extraction(array, &expr, &mut ctx)?.apply_bound(&expr)?;
+            let array = if sparse && !prefilter {
+                array.filter(mask.clone())?
             } else {
-                // Run over the full array, with a simpler bitand at the end.
-                let array = array.apply_bound(&expr)?;
-                let mut ctx = session.create_execution_ctx();
-                let array_mask = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
-
-                mask.bitand(&array_mask)
+                array
+            };
+            let result = array.fill_null(false)?.execute::<Mask>(&mut ctx)?;
+            let array_mask = if sparse {
+                mask.intersect_by_rank(&result)
+            } else {
+                mask.bitand(&result)
             };
 
             trace!(
@@ -198,9 +229,16 @@ impl LayoutReader for FlatReader {
             .vortex_expect("Row range begin must fit within FlatLayout size")
             ..usize::try_from(row_range.end)
                 .vortex_expect("Row range end must fit within FlatLayout size");
+        if mask.peek().is_some_and(Mask::all_false) {
+            let dtype = expr.dtype().clone();
+            return Ok(
+                async move { Canonical::try_empty(&dtype).map(IntoArray::into_array) }.boxed(),
+            );
+        }
         let name = Arc::clone(&self.name);
-        let array = self.array_future();
+        let array = self.array_future(&mask);
         let expr = expr.clone();
+        let inner = Arc::clone(&self.inner);
 
         Ok(async move {
             trace!("Flat array evaluation {} - {}", name, expr);
@@ -208,7 +246,7 @@ impl LayoutReader for FlatReader {
             // Wait for the mask first: a chunk without selected rows needs no decode.
             let mask = mask.await?;
             if mask.all_false() {
-                return Ok(Canonical::empty(expr.dtype()).into_array());
+                return Canonical::try_empty(expr.dtype()).map(IntoArray::into_array);
             }
 
             let mut array = mark_pending_wait(array).await?;
@@ -225,6 +263,12 @@ impl LayoutReader for FlatReader {
             if !mask.all_true() {
                 array = array.filter(mask)?;
             }
+
+            array = decode_for_repeated_extraction(
+                array,
+                &expr,
+                &mut inner.session.create_execution_ctx(),
+            )?;
 
             // Evaluate the projection expression.
             array = array.apply_bound(&expr)?;
@@ -262,29 +306,34 @@ mod test {
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
-    use vortex_array::expr::byte_length;
-    use vortex_array::expr::checked_add;
-    use vortex_array::expr::gt;
-    use vortex_array::expr::lit;
-    use vortex_array::expr::not_eq;
-    use vortex_array::expr::root;
     use vortex_array::scalar::Scalar;
     use vortex_array::validity::Validity;
     use vortex_buffer::buffer;
     use vortex_error::VortexExpect;
     use vortex_error::VortexResult;
     use vortex_error::vortex_err;
+    use vortex_expr::ArrayExprExt;
+    use vortex_expr::checked_add;
+    use vortex_expr::gt;
+    use vortex_expr::is_not_null;
+    use vortex_expr::lit;
+    use vortex_expr::not_eq;
+    use vortex_expr::root;
+    use vortex_functions::expr::byte_length;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
+    use vortex_session::registry::ReadContext;
 
     use super::FlatReader;
     use crate::LayoutReaderRef;
     use crate::LayoutStrategy;
+    use crate::layouts::flat::FlatLayout;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
     use crate::scan::split_gate::GatedSplit;
     use crate::scan::split_gate::SplitGate;
+    use crate::segments::CountingSegmentSource;
     use crate::segments::SegmentFuture;
     use crate::segments::SegmentId;
     use crate::segments::SegmentSource;
@@ -295,12 +344,12 @@ mod test {
     use crate::test::new_session;
 
     #[derive(Clone)]
-    struct CountingSegmentSource {
+    struct CountedSegments {
         inner: TestSegments,
         requests: Arc<AtomicUsize>,
     }
 
-    impl SegmentSource for CountingSegmentSource {
+    impl SegmentSource for CountedSegments {
         fn request(&self, id: SegmentId) -> SegmentFuture {
             self.requests.fetch_add(1, Ordering::Relaxed);
             self.inner.request(id)
@@ -324,7 +373,7 @@ mod test {
     ) -> VortexResult<LayoutReaderRef> {
         let array_ctx = ArrayContext::empty();
         let segments = TestSegments::default();
-        let source: Arc<dyn SegmentSource> = Arc::new(CountingSegmentSource {
+        let source: Arc<dyn SegmentSource> = Arc::new(CountedSegments {
             inner: segments.clone(),
             requests,
         });
@@ -455,6 +504,59 @@ mod test {
                 rows?;
                 drop(permit);
             }
+            Ok(())
+        })
+    }
+
+    #[rstest]
+    #[case::ready_bool(DType::Bool(Nullability::Nullable), true, true, 0)]
+    #[case::pending_bool(DType::Bool(Nullability::Nullable), false, false, 2)]
+    #[case::shared_pending_bool(DType::Bool(Nullability::Nullable), false, true, 1)]
+    #[case::pending_variant(DType::Variant(Nullability::Nullable), false, true, 0)]
+    fn empty_mask_segment_requests(
+        #[case] dtype: DType,
+        #[case] ready: bool,
+        #[case] share_reader: bool,
+        #[case] expected_requests: usize,
+    ) -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let segments = Arc::new(CountingSegmentSource::new(
+                Arc::new(TestSegments::default()),
+            ));
+            let layout = FlatLayout::new(4, dtype, SegmentId::from(0), ReadContext::new([]));
+            let layout = layout.into_layout();
+            let reader = layout.new_reader(
+                "".into(),
+                Arc::<CountingSegmentSource>::clone(&segments),
+                &session,
+                &Default::default(),
+            )?;
+            let mask = if ready {
+                MaskFuture::ready(Mask::new_false(4))
+            } else {
+                MaskFuture::new(4, async { Ok(Mask::new_false(4)) })
+            };
+            let predicate = is_not_null(root()).bind(reader.dtype())?;
+            let filter = reader.filter_evaluation(&(0..4), &predicate, mask.clone())?;
+            let root = root().bind(reader.dtype())?;
+            let projection_reader = if share_reader {
+                Arc::clone(&reader)
+            } else {
+                layout.new_reader(
+                    "".into(),
+                    Arc::<CountingSegmentSource>::clone(&segments),
+                    &session,
+                    &Default::default(),
+                )?
+            };
+            let projection = projection_reader.projection_evaluation(&(0..4), &root, mask)?;
+            assert_eq!(segments.requests(), expected_requests);
+            assert!(filter.await?.all_false());
+            let projected = projection.await?;
+            assert_eq!(projected.dtype(), reader.dtype());
+            assert!(projected.is_empty());
+            assert_eq!(segments.requests(), expected_requests);
             Ok(())
         })
     }

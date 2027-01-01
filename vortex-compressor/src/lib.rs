@@ -75,6 +75,8 @@ pub use compressor::PlanReuseOptions;
 pub use compressor::RunChoice;
 pub use compressor::RunCompressor;
 pub use compressor::StatefulCompressor;
+pub use compressor::aligned_chunk_slices;
 pub use compressor::plan::CompressionPlan;
+pub use compressor::sample_aligned_chunks;
 
 mod trace;
