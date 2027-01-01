@@ -222,7 +222,7 @@ opendal = { version = "0.59.4", default-features = false }
 opentelemetry = "0.32.0"
 opentelemetry-otlp = "0.32.0"
 opentelemetry_sdk = "0.32.0"
-parking_lot = { version = "0.12.3", features = ["nightly"] }
+parking_lot = { version = "0.13", features = ["nightly"] }
 parquet = "60.2.0"
 parquet-variant = "60.2.0"
 parquet-variant-compute = "60.2.0"
