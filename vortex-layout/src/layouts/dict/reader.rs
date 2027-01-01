@@ -515,6 +515,8 @@ mod tests {
     use vortex_expr::Expression;
     use vortex_expr::bound::pack as bound_pack;
     use vortex_expr::cast;
+    use vortex_expr::checked_add;
+    use vortex_expr::col;
     use vortex_expr::eq;
     use vortex_expr::fill_null;
     use vortex_expr::get_item;
@@ -522,8 +524,10 @@ mod tests {
     use vortex_expr::is_not_null;
     use vortex_expr::lit;
     use vortex_expr::numeric;
+    use vortex_expr::or;
     use vortex_expr::pack;
     use vortex_expr::root;
+    use vortex_expr::transform::BoundPartitionedExpr;
     use vortex_functions::expr::byte_length;
     use vortex_functions::expr::is_null;
     use vortex_functions::expr::like;
@@ -550,6 +554,8 @@ mod tests {
     use crate::layouts::dict::writer::DictLayoutOptions;
     use crate::layouts::dict::writer::DictStrategy;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::layouts::partitioned::PartitionedEval;
+    use crate::layouts::struct_::StructLayout;
     use crate::scan::split_gate::GatedSplit;
     use crate::scan::split_gate::SplitGate;
     use crate::segments::TestSegments;
@@ -1213,6 +1219,43 @@ mod tests {
         })
     }
 
+    /// The selected codes agree, but adding the unreferenced values at code zero overflows.
+    #[test]
+    fn selected_dictionaries_with_matching_codes_skip_unreferenced_overflow() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let segments = Arc::new(TestSegments::default());
+            let mut fields = Vec::new();
+            for (values, codes) in [
+                (buffer![i32::MAX, 1], buffer![0u8, 1, 1, 1]),
+                (buffer![1i32, 2], buffer![1u8, 0, 1, 1]),
+            ] {
+                let values = write_flat_layout(values.into_array(), &segments, &session).await?;
+                let codes = write_flat_layout(codes.into_array(), &segments, &session).await?;
+                fields.push(
+                    DictLayout::new_with_all_values_referenced(values, codes, true).into_layout(),
+                );
+            }
+            let dtype = DType::Struct(
+                StructFields::from_iter(
+                    ["a", "b"]
+                        .map(|name| (name, DType::Primitive(PType::I32, Nullability::NonNullable))),
+                ),
+                Nullability::NonNullable,
+            );
+            let layout = StructLayout::new(4, dtype, fields).into_layout();
+            let reader =
+                layout.new_reader("pair".into(), segments, &session, &Default::default())?;
+            let filter = eq(checked_add(col("a"), col("b")), lit(3)).bind(reader.dtype())?;
+            let selected = Mask::from_iter([false, false, true, true]);
+            let result = reader
+                .filter_evaluation(&(0..4), &filter, MaskFuture::ready(selected.clone()))?
+                .await?;
+            assert_eq!(result, selected);
+            Ok(())
+        })
+    }
+
     #[test]
     fn subset_projection_clears_all_values_referenced() -> VortexResult<()> {
         block_on(|handle| async move {
@@ -1541,6 +1584,66 @@ mod tests {
                 rows?;
                 drop(permit);
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn partitioned_filter_shares_dictionary_predicates() -> VortexResult<()> {
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let source = VarBinViewArray::from_iter_str(
+                (0..64).flat_map(|_| ["alpha", "beta", "gamma", "delta"]),
+            );
+            let (layout, segments) = write_dict_layout(source.into_array(), &session).await;
+            let reader =
+                layout.new_reader("dict".into(), segments, &session, &Default::default())?;
+            let dict = reader
+                .as_any()
+                .downcast_ref::<DictReader>()
+                .vortex_expect("dictionary reader");
+            let predicates = [
+                like(root(), lit("a%")).bind(reader.dtype())?,
+                eq(root(), lit("beta")).bind(reader.dtype())?,
+            ];
+            let names = FieldNames::from(["a", "b"]);
+            let dtype = DType::Struct(
+                StructFields::new(
+                    names.clone(),
+                    predicates.iter().map(|expr| expr.dtype().clone()).collect(),
+                ),
+                Nullability::NonNullable,
+            );
+            let eval = Arc::new(PartitionedEval::new(BoundPartitionedExpr {
+                root: or(col("a"), col("b")).bind(&dtype)?,
+                partitions: Box::new(predicates),
+                partition_annotations: Box::new([FieldName::from("a"), FieldName::from("b")]),
+                partition_names: names,
+            })?);
+            let split = |start, selection| {
+                let rows = start..start + 128;
+                Arc::clone(&eval).into_mask_future(
+                    selection,
+                    |_, expr, mask| reader.filter_evaluation(&rows, expr, mask),
+                    |_, expr, mask| reader.projection_evaluation(&rows, expr, mask),
+                    session.clone(),
+                )
+            };
+            let selection = Mask::from_iter((0..128).map(|i| i % 4 != 0));
+            let first = split(0, MaskFuture::ready(selection.clone()))?;
+            let second = split(64, MaskFuture::new(128, async move { Ok(selection) }))?;
+            assert_eq!(
+                dict.values_evals
+                    .lock()
+                    .iter()
+                    .filter(|(_, slot)| slot.is_live())
+                    .count(),
+                2
+            );
+            let (first, second) = futures::try_join!(first, second)?;
+            let expected = Mask::from_iter((0..128).map(|i| i % 4 == 1));
+            assert_eq!(first, expected);
+            assert_eq!(second, expected);
             Ok(())
         })
     }

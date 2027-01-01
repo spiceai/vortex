@@ -3,8 +3,7 @@
 
 //! Reassembling decimal arrays and values from their parts.
 //!
-//! Assembly preserves the [part layout](crate) and returns values at the canonical width, as
-//! [`assemble_decimal`] describes.
+//! Assembly preserves the [part layout](crate) and can defer widening a lone MSP.
 
 use std::ops::BitOr;
 use std::ops::Shl;
@@ -12,10 +11,12 @@ use std::ops::Shl;
 use vortex_array::ArrayRef;
 use vortex_array::ExecutionCtx;
 use vortex_array::IntoArray;
+use vortex_array::arrays::Bool;
 use vortex_array::arrays::DecimalArray;
 use vortex_array::arrays::PrimitiveArray;
 use vortex_array::arrays::WidenArray;
 use vortex_array::arrays::decimal::copy_to_canonical_width;
+use vortex_array::arrays::decimal::valid_range;
 use vortex_array::buffer::BufferHandle;
 use vortex_array::dtype::DType;
 use vortex_array::dtype::DecimalDType;
@@ -24,6 +25,9 @@ use vortex_array::dtype::NativeDecimalType;
 use vortex_array::dtype::NativePType;
 use vortex_array::dtype::i256;
 use vortex_array::match_each_signed_integer_ptype;
+use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProviderExt;
+use vortex_array::validity::Validity;
 use vortex_buffer::Buffer;
 use vortex_buffer::BufferMut;
 use vortex_buffer::trusted_len::TrustedLen;
@@ -35,13 +39,11 @@ use super::DecimalBytePartsData;
 use super::LOWER_PART_BITS;
 use super::MAX_LOWER_PARTS;
 
-/// Reassemble validated parts into the canonical decimal array.
+/// Reassemble validated parts, reading the narrow child of an integer [`Widen`] directly.
 ///
-/// See [`DecimalBytePartsData::validate`] for the part requirements. Assembly reads the narrow
-/// child of a [`Widen`] MSP, which avoids an intermediate widening copy. A lone MSP at the
-/// canonical width reuses its executed buffer, and a narrower lone MSP gets one sign-extending
-/// copy. Lower parts assemble straight into the canonical width. No value-range scan is needed, as
-/// the [part layout](crate) explains.
+/// A lone MSP that fits a decimal at its stored width shares its buffer. A decimal [`Widen`]
+/// then lets consumers such as Arrow copy straight to their target width. Otherwise assembly
+/// writes the canonical width directly, including when there are lower parts.
 ///
 /// # Errors
 ///
@@ -58,20 +60,46 @@ pub fn assemble_decimal(
     DecimalBytePartsData::validate(msp, lower_parts.iter(), decimal_dtype, &dtype, msp.len())?;
 
     // TODO(connor): Broadcast constant parts directly instead of materializing their buffers.
-    let msp = WidenArray::to_stored_integer(msp).execute::<PrimitiveArray>(exec_ctx)?;
-    let validity = msp.validity()?;
+    let primitive = WidenArray::to_stored_integer(msp).execute::<PrimitiveArray>(exec_ctx)?;
+    let validity = primitive.validity()?;
+    let canonical_type = decimal_dtype.canonical_values_type();
 
-    let values = if lower_parts.is_empty() {
-        msp_at_canonical_width(&msp, decimal_dtype)?
-    } else {
+    let values = if !lower_parts.is_empty() {
         let lower_parts = lower_parts
             .iter()
             .map(|part| part.clone().execute::<PrimitiveArray>(exec_ctx))
             .collect::<VortexResult<Vec<_>>>()?;
-        assemble_canonical_width(&msp, &lower_parts, decimal_dtype)
+        assemble_canonical_width(&primitive, &lower_parts, decimal_dtype)
+    } else if DecimalType::try_from(primitive.ptype())? == canonical_type {
+        primitive.buffer_handle().clone()
+    } else {
+        // Use the largest precision at the stored width. Choosing a different child width
+        // would copy twice for consumers that execute the Widen to canonical values.
+        let precision =
+            match_each_signed_integer_ptype!(primitive.ptype(), |T| { T::MAX_PRECISION });
+        let scale = decimal_dtype.scale();
+        if scale <= precision as i8
+            && primitive.buffer_handle().is_on_host()
+            && validity.as_array().is_none_or(ArrayRef::is_host)
+            && fits_stored_precision(msp, &primitive, precision, &validity, exec_ctx)?
+        {
+            let child_dtype = DecimalDType::new(precision, scale);
+            let child = DecimalArray::try_new_handle_from_trusted_values(
+                primitive.buffer_handle().clone(),
+                child_dtype.canonical_values_type(),
+                child_dtype,
+                validity,
+            )?;
+            return Ok(WidenArray::try_new(child.into_array(), dtype)?.into_array());
+        }
+
+        // Widening sign-extends every slot without reading the mask.
+        let mask = Mask::new_true(primitive.len());
+        match_each_signed_integer_ptype!(primitive.ptype(), |T| {
+            copy_to_canonical_width(primitive.as_slice::<T>(), &mask, decimal_dtype)?
+        })
     };
 
-    let canonical_type = decimal_dtype.canonical_values_type();
     Ok(DecimalArray::try_new_handle_from_trusted_values(
         values,
         canonical_type,
@@ -81,24 +109,55 @@ pub fn assemble_decimal(
     .into_array())
 }
 
-/// Return the values of a lone MSP at the canonical width of `decimal_dtype`.
-///
-/// An MSP at the canonical width reuses its buffer. A narrower MSP gets a sign-extending copy.
-fn msp_at_canonical_width(
-    msp: &PrimitiveArray,
-    decimal_dtype: DecimalDType,
-) -> VortexResult<BufferHandle> {
-    if DecimalType::try_from(msp.ptype())? == decimal_dtype.canonical_values_type() {
-        return Ok(msp.buffer_handle().clone());
+/// Check the largest decimal precision supported by the stored integer without rescaling.
+fn fits_stored_precision(
+    msp: &ArrayRef,
+    primitive: &PrimitiveArray,
+    precision: u8,
+    validity: &Validity,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    if validity.definitely_all_null() || primitive.is_empty() {
+        return Ok(true);
+    }
+    let limit = i64::MAX_BY_PRECISION[usize::from(precision)];
+    for array in [msp, primitive.as_ref()] {
+        let stats = array.statistics();
+        if let Some((min, max)) = stats
+            .get_as::<i64>(Stat::Min)
+            .zip(stats.get_as::<i64>(Stat::Max))
+            .into_inner()
+        {
+            return Ok(min <= max && min >= -limit && max <= limit);
+        }
     }
 
-    // NB: A stored MSP is never wider than the canonical width, so this copy only widens. A
-    // widening copy checks no values and does not read the mask, so the all-true mask is safe even
-    // when the MSP has nulls.
-    let mask = Mask::new_true(msp.len());
-    Ok(match_each_signed_integer_ptype!(msp.ptype(), |T| {
-        copy_to_canonical_width(msp.as_slice::<T>(), &mask, decimal_dtype)?
-    }))
+    match_each_signed_integer_ptype!(primitive.ptype(), |T| {
+        fits_precision(primitive.as_slice::<T>(), limit, validity, ctx)
+    })
+}
+
+fn fits_precision<T: NativeDecimalType + Into<i64>>(
+    values: &[T],
+    limit: i64,
+    validity: &Validity,
+    ctx: &mut ExecutionCtx,
+) -> VortexResult<bool> {
+    // Scan blocks so a value outside the precision can stop the scan early. Only consult
+    // validity if such a value could be a null payload.
+    let fits = |(min, max): (T, T)| min.into() >= -limit && max.into() <= limit;
+    if values
+        .chunks(1024)
+        .all(|block| valid_range(block, &Mask::new_true(block.len())).is_none_or(fits))
+    {
+        return Ok(true);
+    }
+    // Preserve lazy validity. Executing it just for this check could fail or decode it twice.
+    if !validity.as_array().is_some_and(|array| array.is::<Bool>()) {
+        return Ok(false);
+    }
+    let mask = validity.execute_mask(values.len(), ctx)?;
+    Ok(valid_range(values, &mask).is_none_or(fits))
 }
 
 /// Assemble the MSP and one to three `u64` lower parts at the canonical width of `decimal_dtype`.

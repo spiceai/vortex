@@ -104,6 +104,9 @@ workspace-default-features = "allow"
 # members of the workspace. This can be overridden by allowing/denying `default`
 # on a crate-by-crate basis if desired.
 external-default-features = "allow"
+deny = [
+    { crate = "oneshot", reason = "Use tokio::sync::oneshot or futures::channel::oneshot for cancellable receivers (spiceai/spiceai#12551)." },
+]
 
 # This section is considered when running `cargo deny check sources`.
 # More documentation about the 'sources' section can be found here:
