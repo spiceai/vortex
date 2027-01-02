@@ -8,6 +8,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use vortex_array::dtype::FieldPath;
+use vortex_array::stats::Stat;
 use vortex_btrblocks::BtrBlocksCompressor;
 use vortex_btrblocks::BtrBlocksCompressorBuilder;
 use vortex_btrblocks::PlanReuseOptions;
@@ -71,6 +72,8 @@ struct Compressors {
     full: Arc<dyn CompressorPlugin>,
     /// Shares the choice for dictionary values across runs of this column.
     runs: Option<RunCompressor>,
+    /// The statistics to compute on a chunk before it is compressed.
+    chunk_stats: Vec<Stat>,
 }
 
 impl CompressorConfig {
@@ -93,12 +96,18 @@ impl CompressorConfig {
                     codes: Arc::new(with_plan_reuse(codes, plan_reuse)),
                     runs: full.run_compressor(),
                     full: Arc::new(full),
+                    // BtrBlocks rebuilds most arrays without their statistics and computes those it
+                    // needs. Counting nulls can cache the valid-row count on a validity bitmap,
+                    // which is written with it.
+                    chunk_stats: vec![Stat::NullCount],
                 }
             }
             CompressorConfig::Opaque(compressor) => Compressors {
                 codes: Arc::clone(&compressor),
                 full: compressor,
                 runs: None,
+                // It may read a chunk's statistics, or return the chunk with them.
+                chunk_stats: Stat::all().collect(),
             },
         }
     }
@@ -113,6 +122,7 @@ fn coalesce_then_compress(
     data_block_target_bytes: Option<u64>,
     max_bytes: Option<u64>,
     stateful: bool,
+    chunk_stats: &[Stat],
 ) -> RepartitionStrategy {
     RepartitionStrategy::new(
         CompressingStrategy::new(buffered, compressor)
@@ -121,7 +131,8 @@ fn coalesce_then_compress(
             } else {
                 0
             })
-            .with_stateful(stateful),
+            .with_stateful(stateful)
+            .with_stats(chunk_stats),
         RepartitionWriterOptions {
             // Write stream partitions roughly become segments. Because Vortex never reads less
             // than one segment, the size of segments and, therefore, partitions, must be small
@@ -425,6 +436,7 @@ impl WriteStrategyBuilder {
             self.data_block_target_bytes,
             self.data_block_max_bytes,
             stateful,
+            &compressors.chunk_stats,
         );
         let fallback = coalesce_then_compress(
             buffered,
@@ -433,13 +445,15 @@ impl WriteStrategyBuilder {
             self.data_block_target_bytes,
             self.data_block_max_bytes,
             stateful,
+            &compressors.chunk_stats,
         );
         let full_compressor = compressors.full;
 
         // 2.1. | 3.1. compress stats tables and dict values.
         let compress_then_flat =
             CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&full_compressor))
-                .with_stateful(stateful);
+                .with_stateful(stateful)
+                .with_stats(&compressors.chunk_stats);
 
         // 3. apply dict encoding or fallback
         let probe_compressor = if let Some(probe_compressor) = self.probe_compressor {

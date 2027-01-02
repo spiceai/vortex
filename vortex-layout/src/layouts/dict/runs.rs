@@ -150,8 +150,8 @@ fn compress(
     backpressure: &Backpressure,
     ctx: &mut ExecutionCtx,
 ) -> VortexResult<(ArrayRef, Option<RunChoice>)> {
-    let stats: Vec<Stat> = Stat::all().collect();
-    let size = compute_chunk_stats(values, &stats, ctx)?;
+    // The compressor rebuilds the values without their statistics and computes those it needs.
+    let size = compute_chunk_stats(values, &[Stat::NullCount], ctx)?;
     let (compressed, choice) = compressor.compress(values, choice, ctx)?;
     backpressure.record_ratio(size, compressed.nbytes());
     Ok((compressed, choice))
@@ -169,6 +169,7 @@ mod tests {
     use vortex_array::IntoArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::assert_arrays_eq;
+    use vortex_array::stats::StatsProvider;
     use vortex_btrblocks::BtrBlocksCompressorBuilder;
     use vortex_error::VortexExpect;
     use vortex_io::runtime::AbortHandle;
@@ -254,6 +255,25 @@ mod tests {
         let bound = if run == 18 { 1 } else { 5 << (run / 2) };
         let values: PrimitiveArray = (0..4096).map(|i| (i * 40_503) % bound).collect();
         values.into_array()
+    }
+
+    #[test]
+    fn only_the_null_count_is_computed_before_compression() -> VortexResult<()> {
+        let session = new_session();
+        let values = values_of(0);
+        let mut ctx = session.create_execution_ctx();
+        compress(
+            &run_compressor(&session),
+            &values,
+            None,
+            &Backpressure::new(),
+            &mut ctx,
+        )?;
+        let computed = Stat::all()
+            .filter(|stat| values.statistics().get(*stat).into_inner().is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(computed, [Stat::NullCount, Stat::UncompressedSizeInBytes]);
+        Ok(())
     }
 
     /// Runs 0, 9, 18, ... are searched, and every other run is handed the last of their
