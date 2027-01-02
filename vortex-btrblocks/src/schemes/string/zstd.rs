@@ -3,6 +3,9 @@
 
 //! Zstd string compression without dictionaries (nvCOMP compatible).
 
+use std::num::NonZeroUsize;
+use std::sync::LazyLock;
+
 use vortex_array::ArrayId;
 use vortex_array::Canonical;
 use vortex_array::ExecutionCtx;
@@ -18,6 +21,13 @@ use crate::CompressorContext;
 use crate::Encoded;
 use crate::Scheme;
 use crate::schemes::zstd_var_bin_view_values_per_frame;
+
+static MAX_VALUES_PER_FRAME: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var("SPICED_TEST_ZSTD_FRAME_VALUES")
+        .ok()
+        .and_then(|value| value.parse::<NonZeroUsize>().ok())
+        .map_or(usize::MAX, NonZeroUsize::get)
+});
 
 /// Zstd compression without dictionaries (nvCOMP compatible).
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -65,7 +75,7 @@ impl Scheme for ZstdScheme {
             Ok(vortex_zstd::Zstd::from_var_bin_view_without_dict(
                 &input,
                 3,
-                values_per_frame,
+                values_per_frame.min(*MAX_VALUES_PER_FRAME),
                 exec_ctx,
             )?
             .into_array())

@@ -4,9 +4,11 @@
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use parking_lot::Mutex;
 use tracing::trace;
 use vortex_array::ArrayRef;
 use vortex_array::Canonical;
@@ -41,6 +43,28 @@ use crate::segments::mark_pending_wait;
 //  actual expression? Perhaps all expressions are given a selection mask to decide for themselves?
 const EXPR_EVAL_THRESHOLD: f64 = 0.2;
 
+static DECODE_ONCE: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("SPICED_TEST_TEXT_DECODE_ONCE").is_ok_and(|value| value == "1"));
+static NARROW: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("SPICED_TEST_NARROW_TO_SELECTED").is_ok_and(|value| value == "1")
+});
+
+struct DecodedText {
+    range: Range<usize>,
+    array: ArrayRef,
+}
+
+impl DecodedText {
+    fn slice_if_covered(&self, range: &Range<usize>) -> VortexResult<Option<ArrayRef>> {
+        if range.start < self.range.start || range.end > self.range.end {
+            return Ok(None);
+        }
+        self.array
+            .slice(range.start - self.range.start..range.end - self.range.start)
+            .map(Some)
+    }
+}
+
 pub struct FlatReader {
     name: Arc<str>,
     segment_source: Arc<dyn SegmentSource>,
@@ -54,6 +78,41 @@ pub struct FlatReader {
 struct FlatReaderInner {
     layout: FlatLayout,
     session: VortexSession,
+    narrow: bool,
+    // The scan's reader owns at most one range, even when several filters share the block.
+    decoded: Option<Box<Mutex<Option<DecodedText>>>>,
+}
+
+impl FlatReaderInner {
+    fn filter_slice(&self, array: ArrayRef, range: Range<usize>) -> VortexResult<ArrayRef> {
+        if let Some(slot) = &self.decoded
+            && array.encoding_id().as_ref() == "vortex.zstd"
+        {
+            // Serialize misses so concurrent filters can reuse the same decode.
+            let mut cached = slot.lock();
+            if let Some(text) = cached.as_ref()
+                && let Some(slice) = text.slice_if_covered(&range)?
+            {
+                return Ok(slice);
+            }
+            *cached = None;
+            let decoded = array
+                .slice(range.clone())?
+                .execute::<Canonical>(&mut self.session.create_execution_ctx())?
+                .into_array();
+            *cached = Some(DecodedText {
+                range,
+                array: decoded.clone(),
+            });
+            return Ok(decoded);
+        }
+
+        if range.start > 0 || range.end < array.len() {
+            array.slice(range)
+        } else {
+            Ok(array)
+        }
+    }
 }
 
 impl FlatReader {
@@ -63,10 +122,27 @@ impl FlatReader {
         segment_source: Arc<dyn SegmentSource>,
         session: VortexSession,
     ) -> Self {
+        Self::with_options(layout, name, segment_source, session, *DECODE_ONCE, *NARROW)
+    }
+
+    fn with_options(
+        layout: FlatLayout,
+        name: Arc<str>,
+        segment_source: Arc<dyn SegmentSource>,
+        session: VortexSession,
+        decode_once: bool,
+        narrow: bool,
+    ) -> Self {
         Self {
             name,
             segment_source,
-            inner: Arc::new(FlatReaderInner { layout, session }),
+            inner: Arc::new(FlatReaderInner {
+                decoded: (decode_once && layout.dtype().is_utf8()).then(Box::default),
+                // Decode once also narrows the span to keep the cached range small.
+                narrow: narrow || decode_once,
+                layout,
+                session,
+            }),
             array: WeakArraySlot::new(),
         }
     }
@@ -177,12 +253,22 @@ impl LayoutReader for FlatReader {
             if mask.all_false() {
                 return Ok(mask);
             }
-            let mut array = mark_pending_wait(array).await?;
+            let array = mark_pending_wait(array).await?;
 
             // Slice the array based on the row mask.
-            if row_range.start > 0 || row_range.end < array.len() {
-                array = array.slice(row_range.clone())?;
-            }
+            let full_len = mask.len();
+            let (skip, mask, row_range) = if inner.narrow && !mask.all_true() {
+                let first = mask.first().vortex_expect("nonempty selection");
+                let end = mask.last().vortex_expect("nonempty selection") + 1;
+                (
+                    first,
+                    mask.slice(first..end),
+                    row_range.start + first..row_range.start + end,
+                )
+            } else {
+                (0, mask, row_range)
+            };
+            let mut array = inner.filter_slice(array, row_range)?;
 
             let mask_density = mask.density();
             let sparse = mask_density < EXPR_EVAL_THRESHOLD;
@@ -215,7 +301,15 @@ impl LayoutReader for FlatReader {
                 array_mask.density(),
             );
 
-            Ok(array_mask)
+            if array_mask.len() == full_len {
+                return Ok(array_mask);
+            }
+            let trailing = full_len - skip - array_mask.len();
+            Ok(Mask::from_iter([
+                Mask::new_false(skip),
+                array_mask,
+                Mask::new_false(trailing),
+            ]))
         }))
     }
 
@@ -244,7 +338,7 @@ impl LayoutReader for FlatReader {
             trace!("Flat array evaluation {} - {}", name, expr);
 
             // Wait for the mask first: a chunk without selected rows needs no decode.
-            let mask = mask.await?;
+            let mut mask = mask.await?;
             if mask.all_false() {
                 return Canonical::try_empty(expr.dtype()).map(IntoArray::into_array);
             }
@@ -252,7 +346,15 @@ impl LayoutReader for FlatReader {
             let mut array = mark_pending_wait(array).await?;
 
             // Slice the array based on the row mask.
-            if row_range.start > 0 || row_range.end < array.len() {
+            if let Some(slot) = &inner.decoded
+                && let Some(text) = slot.lock().as_ref()
+                && let (Some(first), Some(last)) = (mask.first(), mask.last())
+                && let Some(slice) =
+                    text.slice_if_covered(&(row_range.start + first..row_range.start + last + 1))?
+            {
+                array = slice;
+                mask = mask.slice(first..=last);
+            } else if row_range.start > 0 || row_range.end < array.len() {
                 array = array.slice(row_range.clone())?;
             }
 
@@ -287,10 +389,12 @@ impl LayoutReader for FlatReader {
 mod test {
     use std::ops::Range;
     use std::sync::Arc;
+    use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
     use futures::FutureExt;
+    use futures::TryStreamExt;
     use futures::channel::oneshot;
     use futures::future::BoxFuture;
     use futures::future::Shared;
@@ -303,6 +407,7 @@ mod test {
     use vortex_array::arrays::BoolArray;
     use vortex_array::arrays::PrimitiveArray;
     use vortex_array::arrays::VarBinArray;
+    use vortex_array::arrays::VarBinViewArray;
     use vortex_array::assert_arrays_eq;
     use vortex_array::dtype::DType;
     use vortex_array::dtype::Nullability;
@@ -320,17 +425,22 @@ mod test {
     use vortex_expr::not_eq;
     use vortex_expr::root;
     use vortex_functions::expr::byte_length;
+    use vortex_functions::expr::like;
     use vortex_io::runtime::single::block_on;
     use vortex_io::session::RuntimeSessionExt;
     use vortex_mask::Mask;
     use vortex_session::VortexSession;
     use vortex_session::registry::ReadContext;
+    use vortex_zstd::Zstd;
 
     use super::FlatReader;
+    use crate::LayoutReader;
     use crate::LayoutReaderRef;
     use crate::LayoutStrategy;
+    use crate::layouts::flat::Flat;
     use crate::layouts::flat::FlatLayout;
     use crate::layouts::flat::writer::FlatLayoutStrategy;
+    use crate::scan::scan_builder::ScanBuilder;
     use crate::scan::split_gate::GatedSplit;
     use crate::scan::split_gate::SplitGate;
     use crate::segments::CountingSegmentSource;
@@ -390,6 +500,177 @@ mod test {
             .await?;
 
         layout.new_reader("".into(), source, session, &Default::default())
+    }
+
+    async fn text_reader(
+        session: &VortexSession,
+        decode_once: bool,
+        narrow: bool,
+    ) -> VortexResult<FlatReader> {
+        vortex_zstd::initialize(session);
+        let strings = VarBinViewArray::from_iter_nullable_str([
+            Some("outside"),
+            Some("red"),
+            Some("red blue"),
+            None,
+            Some("blue"),
+            Some("red"),
+            Some("other"),
+            Some("blue red"),
+        ]);
+        let array = Zstd::from_var_bin_view_without_dict(
+            &strings,
+            3,
+            2,
+            &mut session.create_execution_ctx(),
+        )?
+        .into_array();
+        let segments = Arc::new(TestSegments::default());
+        let (ptr, eof) = SequenceId::root().split();
+        let layout = FlatLayoutStrategy::default()
+            .write_stream(
+                ArrayContext::empty().into(),
+                Arc::<TestSegments>::clone(&segments),
+                array.to_array_stream().sequenced(ptr),
+                eof,
+                session,
+            )
+            .await?;
+        Ok(FlatReader::with_options(
+            layout.as_::<Flat>().clone(),
+            "".into(),
+            segments,
+            session.clone(),
+            decode_once,
+            narrow,
+        ))
+    }
+
+    #[rstest]
+    #[case::original(false, false)]
+    #[case::narrow(false, true)]
+    #[case::reuse(true, false)]
+    fn text_conditions_and_projection(
+        #[case] decode_once: bool,
+        #[case] narrow: bool,
+    ) -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let reader = text_reader(&session, decode_once, narrow).await?;
+            let red = like(root(), lit("%red%")).bind(reader.dtype())?;
+            let blue = like(root(), lit("%blue%")).bind(reader.dtype())?;
+            let selected = Mask::from_indices(8, [1, 2, 3, 4, 5, 6]);
+            let filter =
+                |expr, mask| reader.filter_evaluation(&(0..8), expr, MaskFuture::ready(mask));
+            let first = filter(&red, selected.clone())?.await?;
+            assert_eq!(first, Mask::from_indices(8, [1, 2, 5]));
+            let both = filter(&blue, first.clone())?.await?;
+            assert_eq!(both, Mask::from_indices(8, [2]));
+            let either = &first | &filter(&blue, selected)?.await?;
+            assert_eq!(either, Mask::from_indices(8, [1, 2, 4, 5]));
+            let projected = reader
+                .projection_evaluation(
+                    &(0..8),
+                    &root().bind(reader.dtype())?,
+                    MaskFuture::ready(first),
+                )?
+                .await?;
+            let expected = VarBinViewArray::from_iter_nullable_str([
+                Some("red"),
+                Some("red blue"),
+                Some("red"),
+            ]);
+            assert_arrays_eq!(projected, expected, &mut session.create_execution_ctx());
+            assert_eq!(filter(&red, Mask::new_false(8))?.await?, Mask::new_false(8));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn narrow_preserves_mask_positions() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let reader = text_reader(&session, false, true).await?;
+            let expr = like(root(), lit("%")).bind(reader.dtype())?;
+            for mask in [
+                Mask::new_false(4),
+                Mask::from_indices(4, [0]),
+                Mask::from_indices(4, [3]),
+                Mask::new_true(4),
+            ] {
+                let result = reader
+                    .filter_evaluation(&(4..8), &expr, MaskFuture::ready(mask.clone()))?
+                    .await?;
+                assert_eq!(result, mask);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn concurrent_text_filters_keep_their_own_rows() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let reader = text_reader(&session, true, false).await?;
+            let red = like(root(), lit("%red%")).bind(reader.dtype())?;
+            let blue = like(root(), lit("%blue%")).bind(reader.dtype())?;
+            let left = reader.filter_evaluation(&(0..4), &red, MaskFuture::new_true(4))?;
+            let right = reader.filter_evaluation(&(4..8), &blue, MaskFuture::new_true(4))?;
+            let barrier = Barrier::new(2);
+            let run = |future| {
+                barrier.wait();
+                futures::executor::block_on(future)
+            };
+            let (left, right) = std::thread::scope(|scope| {
+                let a = scope.spawn(|| run(left));
+                let b = scope.spawn(|| run(right));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(left?, Mask::from_indices(4, [1, 2]));
+            assert_eq!(right?, Mask::from_indices(4, [0, 3]));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cached_text_is_replaced_and_released_with_scan() -> VortexResult<()> {
+        block_on(|handle| async {
+            let session = new_session().with_handle(handle);
+            let reader = Arc::new(text_reader(&session, true, false).await?);
+            let red = like(root(), lit("%red%")).bind(reader.dtype())?;
+            let slot = reader.inner.decoded.as_ref().unwrap();
+            let mut ranges = Vec::new();
+            for indices in [[0, 3], [4, 7]] {
+                reader
+                    .filter_evaluation(
+                        &(0..8),
+                        &red,
+                        MaskFuture::ready(Mask::from_indices(8, indices)),
+                    )?
+                    .await?;
+                let cached = slot.lock();
+                let text = cached.as_ref().unwrap();
+                assert_eq!(text.range, indices[0]..indices[1] + 1);
+                ranges.push(text.array.downgrade());
+                assert_eq!(ranges.iter().filter(|r| r.upgrade().is_some()).count(), 1);
+            }
+            reader
+                .filter_evaluation(&(5..7), &red, MaskFuture::new_true(2))?
+                .await?;
+            assert!(ranges[1].upgrade().is_some());
+
+            let weak = Arc::downgrade(&reader);
+            let stream = ScanBuilder::new(session, reader)
+                .with_filter(red)
+                .with_row_range(4..8)
+                .into_stream()?;
+            let results = stream.try_collect::<Vec<_>>().await?;
+            assert_eq!(results[0].len(), 2);
+            drop(results);
+            assert!(weak.upgrade().is_none());
+            assert!(ranges[1].upgrade().is_none());
+            Ok(())
+        })
     }
 
     /// Holds every segment read until the test releases them, standing in for a remote store.

@@ -700,6 +700,22 @@ fn roundtrip_serde(array: &ArrayRef) -> VortexResult<ArrayRef> {
     )
 }
 
+#[test]
+fn utf8_roundtrip_across_frame_boundaries() -> VortexResult<()> {
+    let mut ctx = SESSION.create_execution_ctx();
+    let input = VarBinViewArray::from_iter_str((0..2_049).map(|i| format!("string-value-{i}")));
+    let compressed = Zstd::from_var_bin_view_without_dict(&input, 3, 1_024, &mut ctx)?;
+    assert_eq!(compressed.frames.len(), 3);
+    let read = roundtrip_serde(&compressed.into_array())?;
+    assert_arrays_eq!(
+        read.slice(1_023..2_049)?,
+        input.slice(1_023..2_049)?,
+        &mut ctx
+    );
+    assert_arrays_eq!(read, input, &mut ctx);
+    Ok(())
+}
+
 #[rstest]
 #[case::nullable_primitive_mid_frame(
     PrimitiveArray::from_option_iter((0..40_i32).map(|i| (i % 3 != 0).then_some(i * 10))).into_array(),
