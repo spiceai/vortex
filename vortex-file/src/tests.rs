@@ -87,6 +87,7 @@ use vortex_array::scalar_fn::builtin::pack::Pack;
 use vortex_array::scalar_fn::builtin::pack::PackOptions;
 use vortex_array::stats::Precision;
 use vortex_array::stats::Stat;
+use vortex_array::stats::StatsProvider;
 use vortex_array::stream::ArrayStreamAdapter;
 use vortex_array::stream::ArrayStreamExt;
 use vortex_array::validity::Validity;
@@ -2508,6 +2509,41 @@ async fn test_spawn_writer_writes_between_pushes() -> VortexResult<()> {
 
     let summary = writer.finish().await?;
     assert_eq!(summary.size(), expected.len() as u64);
+    Ok(())
+}
+
+/// The default compressor rebuilds a chunk without its statistics, so the writer asks only for the
+/// null count. Another compressor may keep the chunk, and its statistics reach the file.
+#[rstest]
+#[case::default_compressor(false)]
+#[case::other_compressor(true)]
+#[tokio::test]
+#[cfg_attr(miri, ignore)]
+async fn test_chunk_statistics_are_computed_only_for_a_compressor_that_may_use_them(
+    #[case] other_compressor: bool,
+) -> VortexResult<()> {
+    fn keep_uncompressed(chunk: &ArrayRef, _ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        Ok(chunk.clone())
+    }
+
+    let mut builder = crate::strategy::WriteStrategyBuilder::from_session(&SESSION)
+        .with_row_block_size(1024)
+        .with_data_block_target_bytes(None);
+    if other_compressor {
+        builder = builder.with_compressor(keep_uncompressed);
+    }
+    let chunk = PrimitiveArray::from_iter((0..1024u64).map(|i| (i * 40_503) % 65_537)).into_array();
+    let mut buf = ByteBufferMut::empty();
+    let mut writer = SESSION
+        .write_options()
+        .with_strategy(builder.build())
+        .writer(&mut buf, chunk.dtype().clone());
+    writer.push(chunk.clone()).await?;
+    writer.finish().await?;
+
+    // Nothing else in the writer computes whether a chunk is sorted.
+    let sorted = chunk.statistics().get(Stat::IsSorted).into_inner();
+    assert_eq!(sorted.is_some(), other_compressor);
     Ok(())
 }
 
